@@ -172,6 +172,21 @@ for dim in range(2, 5):
     ott.assert_almost_equal(mesher.build(chain).getVolume(), 0.0)
     print(f"disjoint chain dim={dim}: all empty as expected")
 
+# empty conjuncts: an empty input empties the intersection instead of being
+# skipped, and so does an empty pair intersection in the tree reduction
+boxA = ot.IntervalMesher([1] * 2).build(ot.Interval([0.0] * 2, [1.0] * 2))
+boxB = ot.IntervalMesher([1] * 2).build(ot.Interval([2.0] * 2, [3.0] * 2))
+boxC = ot.IntervalMesher([1] * 2).build(ot.Interval([0.0] * 2, [1.0] * 2))
+emptySample = ot.Sample(0, 2)
+ott.assert_almost_equal(mesher.buildConvexSample([boxA.getVertices(), emptySample]).getSize(), 0)
+ott.assert_almost_equal(mesher.buildConvexTree([boxA.getVertices(), emptySample]).getSize(), 0)
+# (boxA, boxB) is empty while boxC survives: the tree must not return boxC
+ott.assert_almost_equal(
+    mesher.buildConvexTree([boxA.getVertices(), boxB.getVertices(), boxC.getVertices()]).getSize(), 0
+)
+ott.assert_almost_equal(mesher.buildConvexSample([boxA.getVertices(), boxB.getVertices()]).getSize(), 0)
+print("empty conjuncts: all empty as expected")
+
 # tree vs monolithic consistency on overlapping convex inputs
 for dim in range(2, 5):
     overlapping = []
@@ -206,3 +221,72 @@ ott.assert_almost_equal(gridInter.getVolume(), denseInter.getVolume())
 ott.assert_almost_equal(gridInter.getSimplicesNumber(), denseInter.getSimplicesNumber())
 ott.assert_almost_equal(gridInter.getVertices(), denseInter.getVertices(), 1e-12, 1e-12)
 print(f"grid/dense equivalence: vol={gridInter.getVolume():.3g}")
+
+
+# thin strips spanning several cells: every candidate pair is emitted once,
+# from its lowest common cell (no duplicated pieces in the result)
+def strips_mesh(horizontal):
+    vertices = ot.Sample(0, 2)
+    simplices = []
+    for i in range(8):
+        lo, hi = 0.25 * i, 0.25 * i + 0.05
+        if horizontal:
+            quad = [[0.0, lo], [4.0, lo], [4.0, hi], [0.0, hi]]
+        else:
+            quad = [[lo, 0.0], [lo, 4.0], [hi, 4.0], [hi, 0.0]]
+        base = vertices.getSize()
+        vertices.add(quad)
+        simplices += [[base, base + 1, base + 2], [base, base + 2, base + 3]]
+    return ot.Mesh(vertices, simplices)
+
+
+horizontalStrips = strips_mesh(True)
+verticalStrips = strips_mesh(False)
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-GridThreshold", 2**31 - 1)
+denseStrips = mesher.build([horizontalStrips, verticalStrips])
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-GridThreshold", 0)
+gridStrips = mesher.build([horizontalStrips, verticalStrips])
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-GridThreshold", 1 << 10)
+print(f"strip grid volume={gridStrips.getVolume():.6g} dense volume={denseStrips.getVolume():.6g}")
+ott.assert_almost_equal(gridStrips.getVolume(), 64 * 0.05 * 0.05)
+ott.assert_almost_equal(gridStrips.getVolume(), denseStrips.getVolume())
+
+# high dimension: the cell count must be capped before it wraps on 64 bits.
+# Two pieces on one side give two cells per dimension, hence 2^64 cells at
+# dimension 64; an unchecked product wraps to zero and the grid insertion
+# indexes an empty grid.
+dim64 = 64
+
+
+def simplex64(origin, count=1, gap=3.0):
+    vertices = ot.Sample(0, dim64)
+    simplices = []
+    for s in range(count):
+        base = vertices.getSize()
+        o = origin + s * gap
+        vertices.add([[o] * dim64])
+        for k in range(dim64):
+            row = [o] * dim64
+            row[k] = o + 1.0
+            vertices.add([row])
+        simplices.append(list(range(base, base + dim64 + 1)))
+    return ot.Mesh(vertices, simplices)
+
+
+mesh64a = simplex64(0.0, 2)
+mesh64b = simplex64(20.0)
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-GridThreshold", 0)
+far64 = mesher.build([mesh64a, mesh64b])
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-GridThreshold", 1 << 10)
+ott.assert_almost_equal(far64.getVolume(), 0.0)
+print("high-dimension grid: no overflow")
+
+# Reset-proof: module keys survive ResourceMap.Reset()
+ot.ResourceMap.Reset()
+resetInter = mesher.build(
+    [
+        ot.IntervalMesher([1] * 2).build(ot.Interval([0.0] * 2, [3.0] * 2)),
+        ot.IntervalMesher([1] * 2).build(ot.Interval([1.0] * 2, [4.0] * 2)),
+    ]
+)
+ott.assert_almost_equal(resetInter.getVolume(), 4.0)
