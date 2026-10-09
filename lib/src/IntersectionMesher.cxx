@@ -22,6 +22,10 @@
 #include <openturns/SpecFunc.hxx>
 #include <openturns/TBBImplementation.hxx>
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 #include "otmeshing/IntersectionMesher.hxx"
 #include "otmeshing/CloudMesher.hxx"
 #include "otmeshing/ConvexDecompositionMesher.hxx"
@@ -68,6 +72,335 @@ String IntersectionMesher::__repr__() const
 String IntersectionMesher::__str__(const String & ) const
 {
   return __repr__();
+}
+
+// Collapse a convex vertex cloud to its extreme points. Grid-like inputs
+// carry masses of interior vertices that are redundant for the H-rep but
+// make the exact V-H conversion (GMP rationals) explode; the hull is the
+// same polytope, so the intersection is unchanged.
+static Sample ReduceConvexCloud(const Sample & cloud)
+{
+  const UnsignedInteger dimension = cloud.getDimension();
+  if (cloud.getSize() <= 2 * (dimension + 1))
+    return cloud;
+  // Only full-dimensional clouds: flat cells hang Qhull instead of failing
+  const Point cellMin(cloud.getMin());
+  const Point cellMax(cloud.getMax());
+  for (UnsignedInteger k = 0; k < dimension; ++ k)
+    if (!(cellMax[k] > cellMin[k]))
+      return cloud;
+  // Explicit hulls pay off only where Qhull is cheap (measured: instant in
+  // low dim, 11 s for 64 points in 10D, 329 s for 128; full 1024-point 10D
+  // cloud hangs). Above dim 8 the exact kernel digests raw clouds directly
+  // (1.2 s on 1024 points in 10D).
+  if (dimension > 8)
+    return cloud;
+  // Qhull may fail on degenerate high-dim grids: fall back to the raw
+  // cloud, which the exact kernel digests directly (slower, still exact)
+  try
+  {
+    return ConvexHullMesher().build(cloud).getVertices();
+  }
+  catch (const std::exception &)
+  {
+    LOGWARN(OSS() << "IntersectionMesher hull reduction failed, using raw cloud");
+    return cloud;
+  }
+}
+
+// Forward declaration (defined after buildConvex)
+static Mesh AssembleConvexPieces(const Collection<Sample> & pieces,
+                                 const UnsignedInteger dimension);
+
+struct IntersectionMesherConvexTreePolicy
+{
+  const IntersectionMesher & intersectionMesher_;
+  const Collection<Sample> & input_;
+  Collection<Sample> & output_;
+
+  IntersectionMesherConvexTreePolicy(const IntersectionMesher & intersectionMesher,
+                                     const Collection<Sample> & input,
+                                     Collection<Sample> & output)
+    : intersectionMesher_(intersectionMesher)
+    , input_(input)
+    , output_(output)
+  {}
+
+  inline void operator()(const TBBImplementation::BlockedRange<UnsignedInteger> & r) const
+  {
+    for (UnsignedInteger n = r.begin(); n != r.end(); ++n)
+      output_[n] = intersectionMesher_.buildConvexSample({input_[2 * n], input_[2 * n + 1]});
+  }
+};
+
+// Bounding boxes of non-empty vertex clouds (caller-filtered)
+static void ComputeCloudBounds(const Collection<Sample> & pieces,
+                               Sample & lower,
+                               Sample & upper)
+{
+  const UnsignedInteger size = pieces.getSize();
+  const UnsignedInteger dimension = pieces[0].getDimension();
+  lower = Sample(size, dimension);
+  upper = Sample(size, dimension);
+  for (UnsignedInteger i = 0; i < size; ++ i)
+  {
+    lower[i] = pieces[i].getMin();
+    upper[i] = pieces[i].getMax();
+  }
+}
+
+// Number of cells of a `cellsPerDim` subdivision, or a flag telling that the
+// count exceeds `cap`.  Each multiplication is checked first: in dimension 64
+// a power of two subdivision wraps to zero on 64 bits, and a wrapped count
+// would pass the cap test and leave the grid empty.
+static Bool GridSizeExceedsCap(const UnsignedInteger cellsPerDim,
+                               const UnsignedInteger dimension,
+                               const UnsignedInteger cap,
+                               UnsignedInteger & totalCells)
+{
+  totalCells = 1;
+  for (UnsignedInteger k = 0; k < dimension; ++ k)
+  {
+    if (totalCells > cap / cellsPerDim)
+      return true;
+    totalCells *= cellsPerDim;
+  }
+  return totalCells > cap;
+}
+
+// Insert one side into the grid: every piece whose bounding box spans at most
+// 64 cells is listed in each of them, the others are listed in `globals` and
+// paired globally.  The spanned cell ranges are kept for the pair emission.
+static void InsertGridPieces(const Sample & lower,
+                             const Sample & upper,
+                             const UnsignedInteger dimension,
+                             const UnsignedInteger cellsPerDim,
+                             const Point & globalLower,
+                             const Point & cellSize,
+                             const std::vector<UnsignedInteger> & strides,
+                             std::vector< std::vector<UnsignedInteger> > & grid,
+                             std::vector<UnsignedInteger> & firstCells,
+                             std::vector<UnsignedInteger> & lastCells,
+                             std::vector<UnsignedInteger> & globals)
+{
+  const UnsignedInteger count = lower.getSize();
+  std::vector<UnsignedInteger> first(dimension, 0);
+  std::vector<UnsignedInteger> last(dimension, 0);
+  for (UnsignedInteger i = 0; i < count; ++ i)
+  {
+    UnsignedInteger span = 1;
+    Bool tooWide = false;
+    for (UnsignedInteger k = 0; k < dimension; ++ k)
+    {
+      UnsignedInteger c0 = static_cast<UnsignedInteger>((lower(i, k) - globalLower[k]) / cellSize[k]);
+      UnsignedInteger c1 = static_cast<UnsignedInteger>((upper(i, k) - globalLower[k]) / cellSize[k]);
+      c0 = std::min(c0, cellsPerDim - 1);
+      c1 = std::min(c1, cellsPerDim - 1);
+      first[k] = c0;
+      last[k] = c1;
+      // Same overflow guard as the cell count: a wrapped span would fall back
+      // under the budget and enumerate an astronomical odometer.
+      const UnsignedInteger extent = c1 - c0 + 1;
+      if (span > 64 / extent)
+      {
+        tooWide = true;
+        break;
+      }
+      span *= extent;
+    }
+    if (tooWide || (span > 64))
+    {
+      globals.push_back(i);
+      continue;
+    }
+    for (UnsignedInteger k = 0; k < dimension; ++ k)
+    {
+      firstCells[i * dimension + k] = first[k];
+      lastCells[i * dimension + k] = last[k];
+    }
+    // odometer over the spanned cell range
+    std::vector<UnsignedInteger> cursor = first;
+    for (;;)
+    {
+      UnsignedInteger cell = 0;
+      for (UnsignedInteger k = 0; k < dimension; ++ k)
+        cell += cursor[k] * strides[k];
+      grid[cell].push_back(i);
+      UnsignedInteger k = 0;
+      while ((k < dimension) && (++cursor[k] > last[k]))
+      {
+        cursor[k] = first[k];
+        ++ k;
+      }
+      if (k >= dimension)
+        break;
+    }
+  }
+}
+
+// Deterministic candidate order: the cell scan emits pairs cell by cell, so
+// they are sorted back by (first index, second index), as the former global
+// key list did.
+static Bool PairLess(const Indices & first,
+                     const Indices & second)
+{
+  if (first[0] != second[0])
+    return first[0] < second[0];
+  return first[1] < second[1];
+}
+
+// Candidate (i, j) pairs with overlapping bounding boxes, as Indices of
+// size 2. Exact filter: only truly disjoint pairs are skipped, so the
+// downstream exact kernel sees the same non-empty pairs as the dense loop.
+// Pieces spanning many cells are paired globally to bound grid insertions.
+static Collection<Indices> ComputeCandidatePairs(const Collection<Sample> & pieces1,
+                                                 const Collection<Sample> & pieces2)
+{
+  Collection<Indices> pairs(0);
+  const UnsignedInteger n1 = pieces1.getSize();
+  const UnsignedInteger n2 = pieces2.getSize();
+  if (!n1 || !n2)
+    return pairs;
+  const UnsignedInteger dimension = pieces1[0].getDimension();
+  if (!dimension)
+  {
+    for (UnsignedInteger i = 0; i < n1; ++ i)
+      for (UnsignedInteger j = 0; j < n2; ++ j)
+      {
+        Indices pair(2);
+        pair[0] = i;
+        pair[1] = j;
+        pairs.add(pair);
+      }
+    return pairs;
+  }
+  Sample lower1(0, dimension);
+  Sample upper1(0, dimension);
+  Sample lower2(0, dimension);
+  Sample upper2(0, dimension);
+  ComputeCloudBounds(pieces1, lower1, upper1);
+  ComputeCloudBounds(pieces2, lower2, upper2);
+  Point globalLower(dimension, SpecFunc::Infinity);
+  Point globalUpper(dimension, -SpecFunc::Infinity);
+  for (UnsignedInteger i = 0; i < n1; ++ i)
+    for (UnsignedInteger k = 0; k < dimension; ++ k)
+    {
+      globalLower[k] = std::min(globalLower[k], lower1(i, k));
+      globalUpper[k] = std::max(globalUpper[k], upper1(i, k));
+    }
+  for (UnsignedInteger j = 0; j < n2; ++ j)
+    for (UnsignedInteger k = 0; k < dimension; ++ k)
+    {
+      globalLower[k] = std::min(globalLower[k], lower2(j, k));
+      globalUpper[k] = std::max(globalUpper[k], upper2(j, k));
+    }
+  // cells per dimension for ~sqrt(n1*n2) cells total, capped for high dim
+  UnsignedInteger cellsPerDim = static_cast<UnsignedInteger>(std::ceil(std::pow(1.0 * n1 * n2, 1.0 / (2 * dimension))));
+  cellsPerDim = std::max(cellsPerDim, static_cast<UnsignedInteger>(1));
+  // Number of cells for a given subdivision, checked against the cap *before*
+  // every multiplication: cellsPerDim^dimension wraps on 64 bits for wide
+  // pieces (2^64 cells at dimension 64), and a wrapped value would slip under
+  // the cap and make the insertion index point outside the grid.
+  UnsignedInteger totalCells = 1;
+  while ((cellsPerDim > 1) && GridSizeExceedsCap(cellsPerDim, dimension, 65536, totalCells))
+    cellsPerDim /= 2;
+  Point cellSize(dimension);
+  for (UnsignedInteger k = 0; k < dimension; ++ k)
+  {
+    cellSize[k] = (globalUpper[k] - globalLower[k]) / cellsPerDim;
+    if (!(cellSize[k] > 0.0))
+      cellSize[k] = 1.0;
+  }
+  std::vector<UnsignedInteger> strides(dimension, 1);
+  for (UnsignedInteger k = 1; k < dimension; ++ k)
+    strides[k] = strides[k - 1] * cellsPerDim;
+  // One entry list per side and per cell: the scan below then visits only the
+  // cross-side pairs of a cell instead of testing every same-side pair first.
+  std::vector< std::vector<UnsignedInteger> > grid1(totalCells);
+  std::vector< std::vector<UnsignedInteger> > grid2(totalCells);
+  std::vector<UnsignedInteger> global1(0);
+  std::vector<UnsignedInteger> global2(0);
+  // First and last cell spanned by each gridded piece, used to emit a pair
+  // from its lowest common cell only.
+  std::vector<UnsignedInteger> first1(n1 * dimension, 0);
+  std::vector<UnsignedInteger> last1(n1 * dimension, 0);
+  std::vector<UnsignedInteger> first2(n2 * dimension, 0);
+  std::vector<UnsignedInteger> last2(n2 * dimension, 0);
+  InsertGridPieces(lower1, upper1, dimension, cellsPerDim, globalLower, cellSize,
+                   strides, grid1, first1, last1, global1);
+  InsertGridPieces(lower2, upper2, dimension, cellsPerDim, globalLower, cellSize,
+                   strides, grid2, first2, last2, global2);
+  std::vector<Bool> isGlobal1(n1, false);
+  for (UnsignedInteger g = 0; g < global1.size(); ++ g)
+    isGlobal1[global1[g]] = true;
+  std::vector<Bool> isGlobal2(n2, false);
+  for (UnsignedInteger g = 0; g < global2.size(); ++ g)
+    isGlobal2[global2[g]] = true;
+
+  // Emit each candidate pair exactly once, directly, without accumulating a
+  // global key list: a piece spanning several cells is paired once from the
+  // componentwise lowest cell it shares with the other piece.  The cell index
+  // grows with every coordinate, so that lowest cell is the minimum of the two
+  // spanned ranges, and no pair can be emitted from a higher cell.
+  for (UnsignedInteger cell = 0; cell < totalCells; ++ cell)
+  {
+    const std::vector<UnsignedInteger> & content1 = grid1[cell];
+    const std::vector<UnsignedInteger> & content2 = grid2[cell];
+    for (UnsignedInteger a = 0; a < content1.size(); ++ a)
+    {
+      const UnsignedInteger i = content1[a];
+      for (UnsignedInteger b = 0; b < content2.size(); ++ b)
+      {
+        const UnsignedInteger j = content2[b];
+        // exact overlap re-test: sharing a cell is not sufficient
+        Bool overlap = true;
+        for (UnsignedInteger k = 0; k < dimension; ++ k)
+          if ((upper1(i, k) < lower2(j, k)) || (upper2(j, k) < lower1(i, k)))
+          {
+            overlap = false;
+            break;
+          }
+        if (!overlap)
+          continue;
+        UnsignedInteger lowestCell = 0;
+        for (UnsignedInteger k = 0; k < dimension; ++ k)
+          lowestCell += std::max(first1[i * dimension + k], first2[j * dimension + k]) * strides[k];
+        if (lowestCell != cell)
+          continue;
+        Indices pair(2);
+        pair[0] = i;
+        pair[1] = j;
+        pairs.add(pair);
+      }
+    }
+  }
+  // Pieces spanning too many cells are paired with the whole other side; each
+  // such pair is emitted once by excluding the global pieces of the other
+  // side from the complementary loop.
+  for (UnsignedInteger g = 0; g < global1.size(); ++ g)
+    for (UnsignedInteger j = 0; j < n2; ++ j)
+    {
+      if (isGlobal2[j])
+        continue;
+      Indices pair(2);
+      pair[0] = global1[g];
+      pair[1] = j;
+      pairs.add(pair);
+    }
+  for (UnsignedInteger g = 0; g < global2.size(); ++ g)
+    for (UnsignedInteger i = 0; i < n1; ++ i)
+    {
+      if (isGlobal1[i])
+        continue;
+      Indices pair(2);
+      pair[0] = i;
+      pair[1] = global2[g];
+      pairs.add(pair);
+    }
+  // Restore the (first, second) order of the former key list, so the kernel
+  // and the downstream assembly see the same sequence as the dense path.
+  std::sort(pairs.begin(), pairs.end(), PairLess);
+  return pairs;
 }
 
 struct IntersectionMesherConvexSamplePolicy
@@ -124,6 +457,90 @@ static Bool isFullDimensional(const Sample & s)
   return !(mn < SpecFunc::Precision * mx);
 }
 
+struct IntersectionMesherIndexedPolicy
+{
+  const IntersectionMesher & intersectionMesher_;
+  const Collection<Sample> & input1_;
+  const Collection<Sample> & input2_;
+  const Collection<Indices> & pairs_;
+  Collection<Sample> & output_;
+
+  IntersectionMesherIndexedPolicy(const IntersectionMesher & intersectionMesher,
+                                  const Collection<Sample> & input1,
+                                  const Collection<Sample> & input2,
+                                  const Collection<Indices> & pairs,
+                                  Collection<Sample> & output)
+    : intersectionMesher_(intersectionMesher)
+    , input1_(input1)
+    , input2_(input2)
+    , pairs_(pairs)
+    , output_(output)
+  {}
+
+  inline void operator()(const TBBImplementation::BlockedRange<UnsignedInteger> & r) const
+  {
+    for (UnsignedInteger n = r.begin(); n != r.end(); ++n)
+      output_[n] = intersectionMesher_.buildConvexSample({input1_[pairs_[n][0]], input2_[pairs_[n][1]]});
+  }
+};
+
+// Pairwise intersection of two convex-piece lists: dense blocked loop for
+// small products, AABB-grid candidate pairs above the GridThreshold.
+// Returns the non-empty intersections.
+static Collection<Sample> IntersectPieceLists(const IntersectionMesher & mesher,
+                                              const Collection<Sample> & pieces1,
+                                              const Collection<Sample> & pieces2)
+{
+  Collection<Sample> result(0);
+  // drop empty clouds (union members contributing nothing); an emptied list
+  // empties the pairwise product
+  Collection<Sample> dense1(0);
+  for (UnsignedInteger i = 0; i < pieces1.getSize(); ++ i)
+    if (pieces1[i].getSize())
+      dense1.add(pieces1[i]);
+  Collection<Sample> dense2(0);
+  for (UnsignedInteger j = 0; j < pieces2.getSize(); ++ j)
+    if (pieces2[j].getSize())
+      dense2.add(pieces2[j]);
+  if (!dense1.getSize() || !dense2.getSize())
+    return result;
+  const Collection<Sample> & kept1 = dense1;
+  const Collection<Sample> & kept2 = dense2;
+  const UnsignedInteger toDoSize = kept1.getSize() * kept2.getSize();
+  const UnsignedInteger blockSize = ResourceMap::GetAsUnsignedInteger("IntersectionMesher-BlockSize");
+  const UnsignedInteger gridThreshold = ResourceMap::GetAsUnsignedInteger("IntersectionMesher-GridThreshold");
+  if (toDoSize > gridThreshold)
+  {
+    const Collection<Indices> pairs(ComputeCandidatePairs(kept1, kept2));
+    const UnsignedInteger pairsSize = pairs.getSize();
+    LOGDEBUG(OSS() << "Grid filter: " << toDoSize << " pairs -> " << pairsSize << " candidates");
+    Collection<Sample> resultChunk(pairsSize);
+    for (UnsignedInteger done = 0; done < pairsSize; done += blockSize)
+    {
+      const UnsignedInteger actualBlockSize = std::min(blockSize, pairsSize - done);
+      const IntersectionMesherIndexedPolicy policy(mesher, kept1, kept2, pairs, resultChunk);
+      TBBImplementation::ParallelFor(done, done + actualBlockSize, policy);
+      // prune empty intersections
+      for (UnsignedInteger i0 = done; i0 < done + actualBlockSize; ++ i0)
+        if (resultChunk[i0].getSize())
+          result.add(resultChunk[i0]);
+    }
+    return result;
+  }
+  Collection<Sample> denseChunk(blockSize);
+  for (UnsignedInteger done = 0; done < toDoSize; done += blockSize)
+  {
+    const UnsignedInteger actualBlockSize = std::min(blockSize, toDoSize - done);
+    const IntersectionMesherConvexSamplePolicy policy(mesher, kept1, kept2, done, denseChunk);
+    TBBImplementation::ParallelFor(0, actualBlockSize, policy);
+    // prune empty intersections
+    for (UnsignedInteger i0 = 0; i0 < actualBlockSize; ++ i0)
+      if (denseChunk[i0].getSize())
+        result.add(denseChunk[i0]);
+  }
+  return result;
+}
+
 Mesh IntersectionMesher::build(const Collection<Mesh> & coll) const
 {
   const UnsignedInteger size = coll.getSize();
@@ -132,7 +549,8 @@ Mesh IntersectionMesher::build(const Collection<Mesh> & coll) const
   else if (size == 1)
     return coll[0];
 
-  // build decomposition of first mesh
+  // build decomposition of first mesh. Convex inputs are kept whole (one
+  // convex piece) instead of split into simplices: fewer pairs downstream.
   ConvexDecompositionMesher convexDecompositionMesher;
   convexDecompositionMesher.setUseSimplicesDecomposition(useSimplicesDecomposition_);
 #if 0
@@ -140,10 +558,15 @@ Mesh IntersectionMesher::build(const Collection<Mesh> & coll) const
   std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 #endif
   Collection<Sample> unionCurrent;
-  const Collection<Mesh> baseDecomposition0(convexDecompositionMesher.build(coll[0]));
-  const UnsignedInteger baseDecompositionSize0 = baseDecomposition0.getSize();
-  for (UnsignedInteger j = 0; j < baseDecompositionSize0; ++ j)
-    unionCurrent.add(baseDecomposition0[j].getVertices());
+  if (coll[0].getSimplicesNumber() && (coll[0].isConvex() || ConvexDecompositionMesher::IsConvex(coll[0])))
+    unionCurrent.add(ReduceConvexCloud(coll[0].getVertices()));
+  else
+  {
+    const Collection<Mesh> baseDecomposition0(convexDecompositionMesher.build(coll[0]));
+    const UnsignedInteger baseDecompositionSize0 = baseDecomposition0.getSize();
+    for (UnsignedInteger j = 0; j < baseDecompositionSize0; ++ j)
+      unionCurrent.add(baseDecomposition0[j].getVertices());
+  }
 #if 0
   std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
   const Scalar timeDuration = std::chrono::duration<Scalar>(t1 - t0).count();
@@ -159,34 +582,24 @@ Mesh IntersectionMesher::build(const Collection<Mesh> & coll) const
     t0 = std::chrono::steady_clock::now();
 #endif
     Collection<Sample> unionNext;
-    const Collection<Mesh> baseDecomposition(convexDecompositionMesher.build(coll[i]));
-    const UnsignedInteger baseDecompositionSize = baseDecomposition.getSize();
-    //LOGTRACE(OSS() << "Got " << baseDecompositionSize << " parts");
-    for (UnsignedInteger j = 0; j < baseDecompositionSize; ++ j)
-      unionNext.add(baseDecomposition[j].getVertices());
+    if (coll[i].getSimplicesNumber() && (coll[i].isConvex() || ConvexDecompositionMesher::IsConvex(coll[i])))
+      unionNext.add(ReduceConvexCloud(coll[i].getVertices()));
+    else
+    {
+      const Collection<Mesh> baseDecomposition(convexDecompositionMesher.build(coll[i]));
+      const UnsignedInteger baseDecompositionSize = baseDecomposition.getSize();
+      //LOGTRACE(OSS() << "Got " << baseDecompositionSize << " parts");
+      for (UnsignedInteger j = 0; j < baseDecompositionSize; ++ j)
+        unionNext.add(baseDecomposition[j].getVertices());
+    }
 #if 0
     t1 = std::chrono::steady_clock::now();
     timeDuration = std::chrono::duration<Scalar>(t1 - t0).count();
     LOGTRACE(OSS() << "Got " << baseDecompositionSize << " parts in t=" << timeDuration << "s");
     t0 = std::chrono::steady_clock::now();
 #endif
-    // loop over intersections
-    const UnsignedInteger toDoSize = unionCurrent.getSize() * unionNext.getSize();
-    const UnsignedInteger blockSize = ResourceMap::GetAsUnsignedInteger("IntersectionMesher-BlockSize");
-    // LOGTRACE(OSS() << "Ready to compute " << toDoSize << " pairwise intersections by blocks of size " << blockSize);
-    Collection<Sample> result(0);
-    Collection<Sample> resultChunk(blockSize);
-    for (UnsignedInteger done = 0; done < toDoSize; done += blockSize)
-    {
-      const UnsignedInteger actualBlockSize = std::min(blockSize, toDoSize - done);
-      const IntersectionMesherConvexSamplePolicy policy(*this, unionCurrent, unionNext, done, resultChunk);
-      TBBImplementation::ParallelFor(0, actualBlockSize, policy);
-
-      // prune empty intersections
-      for (UnsignedInteger i0 = 0; i0 < actualBlockSize; ++ i0)
-        if (resultChunk[i0].getSize())
-          result.add(resultChunk[i0]);
-    }
+    // loop over intersections (dense or AABB-grid candidates)
+    const Collection<Sample> result(IntersectPieceLists(*this, unionCurrent, unionNext));
 #if 0
     t1 = std::chrono::steady_clock::now();
     timeDuration = std::chrono::duration<Scalar>(t1 - t0).count();
@@ -198,12 +611,8 @@ Mesh IntersectionMesher::build(const Collection<Mesh> & coll) const
       return Mesh(Sample(0, coll[i].getDimension()));
   } // for mesh i
 
-  // build mesh of union of remaining intersections
-  CloudMesher cloudMesher;
-  Collection<Mesh> collMesh(unionCurrent.getSize());
-  for (UnsignedInteger i = 0; i < unionCurrent.getSize(); ++ i)
-    collMesh[i] = cloudMesher.build(unionCurrent[i]);
-  return UnionMesher().build(collMesh);
+  // assemble the surviving convex pieces (single piece: hull+volume mesher)
+  return AssembleConvexPieces(unionCurrent, coll[0].getDimension());
 }
 
 Mesh IntersectionMesher::buildWithConvexParts(const Mesh & mesh, const SampleCollection & convexPieces) const
@@ -215,28 +624,8 @@ Mesh IntersectionMesher::buildWithConvexParts(const Mesh & mesh, const SampleCol
   for (UnsignedInteger j = 0; j < baseDecomposition0.getSize(); ++ j)
     unionCurrent.add(baseDecomposition0[j].getVertices());
 
-  const UnsignedInteger toDoSize = unionCurrent.getSize() * convexPieces.getSize();
-  const UnsignedInteger blockSize = ResourceMap::GetAsUnsignedInteger("IntersectionMesher-BlockSize");
-  Collection<Sample> result(0);
-  Collection<Sample> resultChunk(blockSize);
-  for (UnsignedInteger done = 0; done < toDoSize; done += blockSize)
-  {
-    const UnsignedInteger actualBlockSize = std::min(blockSize, toDoSize - done);
-    const IntersectionMesherConvexSamplePolicy policy(*this, unionCurrent, convexPieces, done, resultChunk);
-    TBBImplementation::ParallelFor(0, actualBlockSize, policy);
-    for (UnsignedInteger i0 = 0; i0 < actualBlockSize; ++ i0)
-      if (resultChunk[i0].getSize())
-        result.add(resultChunk[i0]);
-  }
-
-  if (!result.getSize())
-    return Mesh(Sample(0, mesh.getDimension()));
-
-  CloudMesher cloudMesher;
-  Collection<Mesh> collMesh(result.getSize());
-  for (UnsignedInteger i = 0; i < result.getSize(); ++ i)
-    collMesh[i] = cloudMesher.build(result[i]);
-  return UnionMesher().build(collMesh);
+  const Collection<Sample> result(IntersectPieceLists(*this, unionCurrent, convexPieces));
+  return AssembleConvexPieces(result, mesh.getDimension());
 }
 
 #ifdef OPENTURNS_HAVE_CDDLIB
@@ -287,6 +676,22 @@ String cdd_error_to_string(const dd_ErrorType err)
 #endif
 
 
+// Assemble convex pieces into a mesh: single piece via hull+volume mesher
+// (few tetrahedra), several via per-piece Delaunay plus union
+static Mesh AssembleConvexPieces(const Collection<Sample> & pieces,
+                                 const UnsignedInteger dimension)
+{
+  if (!pieces.getSize())
+    return Mesh(Sample(0, dimension));
+  if (pieces.getSize() == 1)
+    return VolumeMesher().build(ConvexHullMesher().build(pieces[0]));
+  CloudMesher cloudMesher;
+  Collection<Mesh> collMesh(pieces.getSize());
+  for (UnsignedInteger i = 0; i < pieces.getSize(); ++ i)
+    collMesh[i] = cloudMesher.build(pieces[i]);
+  return UnionMesher().build(collMesh);
+}
+
 Mesh IntersectionMesher::buildConvex(const Collection<Mesh> & coll) const
 {
   const UnsignedInteger size = coll.getSize();
@@ -294,29 +699,30 @@ Mesh IntersectionMesher::buildConvex(const Collection<Mesh> & coll) const
     return Mesh(Sample(0, 0));
   else if (size == 1)
     return coll[0];
-  Collection<Sample> collS(size);
-  for (UnsignedInteger i = 0; i < size; ++ i)
-    collS[i] = coll[i].getVertices();
-  const Sample intersectionVertices(buildConvexSample(collS));
+  // pieces per mesh (union semantics within a mesh), folded pairwise across
+  // meshes: split pieces are disjuncts and must flow through the cartesian
+  // product plus union, never through a conjunctive tree/mono reduction.
+  // An empty piece list (empty mesh) empties the whole intersection.
   const UnsignedInteger dimension = coll[0].getDimension();
-  const UnsignedInteger intersectionVerticesNumber = intersectionVertices.getSize();
-
-  // build mesh
-  Mesh result;
-  if (intersectionVerticesNumber == (dimension + 1))
+  const Sample firstPiece(ReduceConvexCloud(coll[0].getVertices()));
+  Collection<Sample> current(0);
+  if (firstPiece.getSize())
+    current.add(firstPiece);
+  if (!current.getSize())
+    return Mesh(Sample(0, dimension));
+  for (UnsignedInteger i = 1; i < size; ++ i)
   {
-    // only one simplex
-    Indices simplex(dimension + 1);
-    simplex.fill(); // orientation may be incorrect
-    const IndicesCollection intersectionSimplices(Collection<Indices>(1, simplex));
-    result = Mesh(intersectionVertices, intersectionSimplices);
+    const Sample nextPiece(ReduceConvexCloud(coll[i].getVertices()));
+    Collection<Sample> next(0);
+    if (nextPiece.getSize())
+      next.add(nextPiece);
+    if (!next.getSize())
+      return Mesh(Sample(0, dimension));
+    current = IntersectPieceLists(*this, current, next);
+    if (!current.getSize())
+      return Mesh(Sample(0, dimension));
   }
-  else if (intersectionVerticesNumber > (dimension + 1))
-  {
-    // fewer tets than delaunay with CloudMesher
-    result = VolumeMesher().build(ConvexHullMesher().build(intersectionVertices));
-  }
-  return result;
+  return AssembleConvexPieces(current, dimension);
 }
 
 
@@ -332,6 +738,12 @@ Sample IntersectionMesher::buildConvexSample(const Collection<Sample> & coll) co
   for (UnsignedInteger i = 1; i < size; ++ i)
     if (coll[i].getDimension() != dimension)
       throw InvalidArgumentException(HERE) << "IntersectionMesher expected vertices of same dimension";
+
+  // An empty conjunct empties the intersection, and the bounds of an empty
+  // cloud are undefined: return before evaluating them.
+  for (UnsignedInteger i = 0; i < size; ++ i)
+    if (coll[i].getSize() == 0)
+      return Sample(0, dimension);
 
   Sample result(0, dimension);
   Point lower1(dimension, -SpecFunc::Infinity);
@@ -351,8 +763,13 @@ Sample IntersectionMesher::buildConvexSample(const Collection<Sample> & coll) co
       if (pruned)
         break;
     }
+    // A pruned input is disjoint from (or only touching) the running box,
+    // hence from the running intersection: the total intersection is empty
+    // (as a volume; boundary-only contacts carry no d-volume to mesh).
+    // Returning now also avoids enumerating the survivors, which would
+    // wrongly produce their non-empty intersection.
     if (pruned)
-      continue;
+      return Sample(0, dimension);
     for (UnsignedInteger k = 0; k < dimension; ++ k)
     {
       lower1[k] = std::max(lower1[k], min1[k]);
@@ -450,6 +867,51 @@ Sample IntersectionMesher::buildConvexSample(const Collection<Sample> & coll) co
 }
 
 
+// Binary-tree pairwise reduction of convex pieces: pairs intersect in
+// parallel per level, odd piece carried over, empties pruned per level
+// with early exit. Each enumeration stays small while intermediates
+// shrink, unlike the monolithic single enumeration of buildConvexSample.
+Sample IntersectionMesher::buildConvexTree(const SampleCollection & coll) const
+{
+  const UnsignedInteger dimension = coll.getSize() ? coll[0].getDimension() : 0;
+  // NB: inputs are conjuncts (all intersected); only same-polytope hull
+  // reduction applies here, never splitting (split pieces are disjuncts)
+  Collection<Sample> current(0);
+  for (UnsignedInteger i = 0; i < coll.getSize(); ++ i)
+  {
+    // An empty conjunct empties the whole intersection: return it explicitly
+    // instead of silently intersecting the remaining inputs.
+    if (coll[i].getSize() == 0)
+      return Sample(0, dimension);
+    const Sample reduced(ReduceConvexCloud(coll[i]));
+    if (reduced.getSize() == 0)
+      return Sample(0, dimension);
+    current.add(reduced);
+  }
+  if (current.getSize() < 2)
+    return current.getSize() ? current[0] : Sample(0, dimension);
+  while (current.getSize() > 1)
+  {
+    const UnsignedInteger pairsNumber = current.getSize() / 2;
+    const UnsignedInteger oddNumber = current.getSize() % 2;
+    Collection<Sample> next(pairsNumber + oddNumber);
+    const IntersectionMesherConvexTreePolicy policy(*this, current, next);
+    TBBImplementation::ParallelFor(0, pairsNumber, policy);
+    if (oddNumber)
+      next[pairsNumber] = current[current.getSize() - 1];
+    current.resize(0);
+    for (UnsignedInteger i = 0; i < next.getSize(); ++ i)
+    {
+      // Same invariant per level: one empty pair intersection empties the
+      // conjunction, so it cannot be pruned like an empty disjunct.
+      if (next[i].getSize() == 0)
+        return Sample(0, dimension);
+      current.add(next[i]);
+    }
+  }
+  return current[0];
+}
+
 // we intersect the convex cylinders in one pass first (if any) to initialize a list of unions of convexes represented as their vertices
 // the main loop iterates the list of non-convex cylinders, with each cylinder is decomposed as a union of convexes
 // if there were no convex cylinders at the previous step we decompose the first non-convex cylinder to initialize the list of unions
@@ -522,19 +984,8 @@ Collection<Sample> IntersectionMesher::buildCylinderConvex(const Collection<Cyli
       unionNext.add(cylinderIJ.getVertices());
     }
 
-    // build lists of intersections to compute
-    const UnsignedInteger toDoSize = unionCurrent.getSize() *  unionNext.getSize();
-
-    // loop over intersections
-    Collection<Sample> result(toDoSize);
-    const IntersectionMesherConvexSamplePolicy policy(*this, unionCurrent, unionNext, 0, result);
-    TBBImplementation::ParallelFor(0, toDoSize, policy);
-
-    // prune empty intersections
-    unionCurrent.resize(0);
-    for (UnsignedInteger i0 = 0; i0 < result.getSize(); ++ i0)
-      if (result[i0].getSize())
-        unionCurrent.add(result[i0]);
+    // loop over intersections (dense or AABB-grid candidates)
+    unionCurrent = IntersectPieceLists(*this, unionCurrent, unionNext);
 
     // early exit if there are no non-empty intersections at this stage
     if (!unionCurrent.getSize())
@@ -602,6 +1053,7 @@ struct IntersectionMesher_init
   IntersectionMesher_init()
   {
     ResourceMap::AddAsUnsignedInteger("IntersectionMesher-BlockSize", 1 << 16);
+    ResourceMap::AddAsUnsignedInteger("IntersectionMesher-GridThreshold", 1 << 10);
     ResourceMap::AddAsScalar("ConvexDecompositionMesher-Threshold", 0.05);
 #ifdef OPENTURNS_HAVE_CDDLIB
     dd_set_global_constants();
