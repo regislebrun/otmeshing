@@ -358,12 +358,31 @@ static Bool SplitPointOnTriangle(const Point & p,
   const Scalar v = (d11 * d20 - d01 * d21) / det;
   const Scalar w = (d00 * d21 - d01 * d20) / det;
   const Scalar u = 1.0 - v - w;
-  const Scalar margin = std::sqrt(SpecFunc::Precision);
-  if (!(u > margin) || !(v > margin) || !(w > margin))
-    return false;
   // distance to the facet plane
   const Scalar norm = std::sqrt(nx * nx + ny * ny + nz * nz);
   if (!(norm > 0.0))
+    return false;
+  // Barycentric coordinates turn into distances to the opposite edges through
+  // u * 2 * area / |bc|, where 2 * area is the normal norm.  A barycentric
+  // margin independent of the face size would leave points between that
+  // margin and the edge tolerance claimed by neither test, so a neighbouring
+  // mesh using such a point would keep a hanging node.  Compare the
+  // barycentric coordinates to the same geometric tolerance as the edge
+  // tests instead.
+  const Scalar lengthBC = std::sqrt((c[0] - b[0]) * (c[0] - b[0])
+                                    + (c[1] - b[1]) * (c[1] - b[1])
+                                    + (c[2] - b[2]) * (c[2] - b[2]));
+  const Scalar lengthCA = std::sqrt((a[0] - c[0]) * (a[0] - c[0])
+                                    + (a[1] - c[1]) * (a[1] - c[1])
+                                    + (a[2] - c[2]) * (a[2] - c[2]));
+  const Scalar lengthAB = std::sqrt((b[0] - a[0]) * (b[0] - a[0])
+                                    + (b[1] - a[1]) * (b[1] - a[1])
+                                    + (b[2] - a[2]) * (b[2] - a[2]));
+  if (!(lengthBC > 0.0) || !(lengthCA > 0.0) || !(lengthAB > 0.0))
+    return false;
+  if (!(u * norm > tolerance * lengthBC)
+      || !(v * norm > tolerance * lengthCA)
+      || !(w * norm > tolerance * lengthAB))
     return false;
   const Scalar distance = std::abs(nx * (p[0] - a[0]) + ny * (p[1] - a[1]) + nz * (p[2] - a[2])) / norm;
   return distance <= tolerance;
@@ -393,6 +412,63 @@ Bool SplitPointOnEdge(const Point & p,
     return false;
   splitParameter = t;
   return true;
+}
+
+// Signed d-volume of a d-simplex, positive for the reference orientation.
+// Only dimensions 2 and 3 reach the refinement loops below.
+static Scalar SimplexSignedVolume(const Sample & vertices,
+                                  const Indices & simplex)
+{
+  const UnsignedInteger dimension = simplex.getSize() - 1;
+  if (dimension == 2)
+  {
+    const Point a(vertices[simplex[0]]);
+    const Point b(vertices[simplex[1]]);
+    const Point c(vertices[simplex[2]]);
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  }
+  if (dimension == 3)
+  {
+    const Point a(vertices[simplex[0]]);
+    const Point b(vertices[simplex[1]]);
+    const Point c(vertices[simplex[2]]);
+    const Point d(vertices[simplex[3]]);
+    const Scalar ux = b[0] - a[0];
+    const Scalar uy = b[1] - a[1];
+    const Scalar uz = b[2] - a[2];
+    const Scalar vx = c[0] - a[0];
+    const Scalar vy = c[1] - a[1];
+    const Scalar vz = c[2] - a[2];
+    const Scalar wx = d[0] - a[0];
+    const Scalar wy = d[1] - a[1];
+    const Scalar wz = d[2] - a[2];
+    return ux * (vy * wz - vz * wy)
+           - uy * (vx * wz - vz * wx)
+           + uz * (vx * wy - vy * wx);
+  }
+  return 0.0;
+}
+
+// A padded lower-dimensional input carries a repeated vertex and has a null
+// volume.  Such a simplex has no intrinsic subdivision to perform: refining it
+// would manufacture collinear or coplanar children, and the later passes would
+// then split them again at their own vertices, duplicating pieces.
+static Bool SimplexHasVolume(const Sample & vertices,
+                             const Indices & simplex)
+{
+  return SimplexSignedVolume(vertices, simplex) != 0.0;
+}
+
+// Children inherit the parent orientation: reverse the winding of a child
+// whose signed volume has the opposite sign, so the union keeps a consistent
+// orientation.  A degenerate child (null signed volume) is left untouched.
+static void OrientLikeParent(const Sample & vertices,
+                             Indices & simplex,
+                             const Scalar parentSignedVolume)
+{
+  if (parentSignedVolume * SimplexSignedVolume(vertices, simplex) >= 0.0)
+    return;
+  std::swap(simplex[0], simplex[simplex.getSize() - 1]);
 }
 } // anonymous namespace
 
@@ -485,6 +561,9 @@ Mesh UnionMesher::build(const MeshCollection & coll) const
       for (UnsignedInteger t = 0; t < finalSimplices.getSize(); ++ t)
       {
         const Indices tri(finalSimplices[t]);
+        // Padded lower-dimensional inputs carry no intrinsic area to subdivide.
+        if (!SimplexHasVolume(weldedVertices, tri))
+          continue;
         // split points per edge: (edge position 0..2, vertex, parameter)
         UnsignedInteger splitEdge = 3;
         UnsignedInteger splitVertex = verticesNumber;
@@ -542,6 +621,10 @@ Mesh UnionMesher::build(const MeshCollection & coll) const
       for (UnsignedInteger t = 0; t < finalSimplices.getSize(); ++ t)
       {
         const Indices tet(finalSimplices[t]);
+        // Padded lower-dimensional inputs carry no intrinsic volume to
+        // subdivide; splitting them would create duplicate collinear pieces.
+        if (!SimplexHasVolume(weldedVertices, tet))
+          continue;
         // edge splits first (1-to-2), then face splits (1-to-3)
         UnsignedInteger splitEdgeA = verticesNumber;
         UnsignedInteger splitEdgeB = verticesNumber;
@@ -573,16 +656,19 @@ Mesh UnionMesher::build(const MeshCollection & coll) const
           for (UnsignedInteger e = 0; e < 4; ++ e)
             if ((tet[e] != splitEdgeA) && (tet[e] != splitEdgeB))
               apex[apexCount++] = tet[e];
+          const Scalar parentSignedVolume = SimplexSignedVolume(weldedVertices, tet);
           Indices first(4);
           first[0] = splitEdgeA;
           first[1] = splitMid;
           first[2] = apex[0];
           first[3] = apex[1];
+          OrientLikeParent(weldedVertices, first, parentSignedVolume);
           Indices second(4);
           second[0] = splitMid;
           second[1] = splitEdgeB;
           second[2] = apex[0];
           second[3] = apex[1];
+          OrientLikeParent(weldedVertices, second, parentSignedVolume);
           finalSimplices[t] = first;
           finalSimplices.add(second);
           refined = true;
@@ -628,21 +714,25 @@ Mesh UnionMesher::build(const MeshCollection & coll) const
               apex = tet[e];
           if (apex >= verticesNumber)
             continue;
+          const Scalar parentSignedVolume = SimplexSignedVolume(weldedVertices, tet);
           Indices first(4);
           first[0] = splitFace[0];
           first[1] = splitFace[1];
           first[2] = faceMid;
           first[3] = apex;
+          OrientLikeParent(weldedVertices, first, parentSignedVolume);
           Indices second(4);
           second[0] = splitFace[1];
           second[1] = splitFace[2];
           second[2] = faceMid;
           second[3] = apex;
+          OrientLikeParent(weldedVertices, second, parentSignedVolume);
           Indices third(4);
           third[0] = splitFace[2];
           third[1] = splitFace[0];
           third[2] = faceMid;
           third[3] = apex;
+          OrientLikeParent(weldedVertices, third, parentSignedVolume);
           finalSimplices[t] = first;
           finalSimplices.add(second);
           finalSimplices.add(third);
@@ -651,6 +741,29 @@ Mesh UnionMesher::build(const MeshCollection & coll) const
       }
     }
     LOGDEBUG(OSS() << "UnionMesher 3D subdivision passes=" << guard);
+  }
+  // Refinement can recreate a simplex already present: splitting a coarse
+  // simplex along a shared face yields children the neighbouring mesh already
+  // carries, and compaction would keep both copies and double-count the
+  // volume. Deduplicate the final list, with the same vertex-set key as the
+  // initial weld.
+  if (finalSimplices.getSize() > 1)
+  {
+    const UnsignedInteger subdividedNumber = finalSimplices.getSize();
+    std::vector< std::pair<Indices, UnsignedInteger> > keyedFinal(subdividedNumber);
+    for (UnsignedInteger i = 0; i < subdividedNumber; ++ i)
+    {
+      Indices key(finalSimplices[i]);
+      std::sort(key.begin(), key.end());
+      keyedFinal[i] = std::make_pair(key, i);
+    }
+    std::sort(keyedFinal.begin(), keyedFinal.end());
+    Collection<Indices> deduplicated(0);
+    for (UnsignedInteger u = 0; u < subdividedNumber; ++ u)
+      if ((u == 0) || (keyedFinal[u].first != keyedFinal[u - 1].first))
+        deduplicated.add(finalSimplices[keyedFinal[u].second]);
+    LOGDEBUG(OSS() << "UnionMesher dropped " << (subdividedNumber - deduplicated.getSize()) << " refined duplicates");
+    finalSimplices = deduplicated;
   }
   // compact unused vertices and return a checked mesh
   const UnsignedInteger finalSize = finalSimplices.getSize();

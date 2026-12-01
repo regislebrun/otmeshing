@@ -207,7 +207,30 @@ ott.assert_almost_equal(tjunction3D.getVerticesNumber(), 22)
 # refinement fired (6 + 24 base simplices subdivided)
 assert tjunction3D.getSimplicesNumber() > 30
 
-# 17. Reset-proof: module keys survive ResourceMap.Reset() (Sphinx plot
+# 17. Refinement must not duplicate simplices the input already provides:
+# splitting ABC at M recreates AMC and MBC, which the second mesh carries.
+dedupVertices = ot.Sample([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0], [1.0, 0.0]])
+triangle = ot.Mesh(dedupVertices, [[0, 1, 2]])
+subdivided = ot.Mesh(dedupVertices, [[0, 3, 2], [3, 1, 2]])
+dedupUnion = mesher.build([triangle, subdivided])
+assert dedupUnion.isValid()
+ott.assert_almost_equal(dedupUnion.getSimplicesNumber(), 2)
+ott.assert_almost_equal(dedupUnion.getVolume(), 2.0)
+print(f"Deduplicated refinement: {dedupUnion}")
+
+# 18. Padded lower-dimensional simplices carry no intrinsic area and must not
+# be refined: refining [A,B,B] would manufacture the non-degenerate triangle
+# AMB and duplicate the segment BM.
+paddedVertices = ot.Sample([[0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+paddedUnion = mesher.build(
+    [ot.Mesh(paddedVertices, [[0, 1, 1]]), ot.Mesh(paddedVertices, [[2, 3, 3]])]
+)
+assert paddedUnion.isValid()
+ott.assert_almost_equal(paddedUnion.getSimplicesNumber(), 2)
+ott.assert_almost_equal(paddedUnion.getVolume(), 3.0)
+print(f"Padded simplices preserved: {paddedUnion}")
+
+# 19. Reset-proof: module keys survive ResourceMap.Reset() (Sphinx plot
 # pre-code calls Reset before every figure)
 ot.ResourceMap.Reset()
 resetUnion = mesher.build(

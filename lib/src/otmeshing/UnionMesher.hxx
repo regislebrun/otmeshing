@@ -29,6 +29,19 @@ namespace OTMESHING
 
 /**
  * @class UnionMesher
+ *
+ * The build() method welds coincident vertices and removes duplicate
+ * simplices.  For small inputs it also repairs T-junctions: a mesh vertex
+ * lying strictly inside an edge or a face of another simplex splits that
+ * simplex, so the nodes match on both sides of an interface.
+ *
+ * The repair is local and best-effort.  It does not coordinate the
+ * subdivision of a face shared by two simplices: when the two sides start
+ * from different triangulations of the same face, their diagonals can cross
+ * without a common vertex, and refinement leaves the interface
+ * non-conforming.  Guaranteeing a conforming simplex subdivision of arbitrary
+ * mismatched interfaces requires a shared face triangulation (or inserted
+ * Steiner points), which is outside the scope of this mesher.
  */
 class OTMESHING_API UnionMesher
   : public OT::PersistentObject
