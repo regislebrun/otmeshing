@@ -281,6 +281,44 @@ ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-GridThreshold", 1 << 10)
 ott.assert_almost_equal(far64.getVolume(), 0.0)
 print("high-dimension grid: no overflow")
 
+# ill-conditioned intermediate: the first pair spans 2^40 x 0.5, its
+# eigenvalue ratio 2^-80 fails the conditioning filter, but the last box clips
+# the result to the well-conditioned unit square. The monolithic fallback must
+# recover it instead of returning an empty mesh.
+H = 2.0**40
+bigA = ot.IntervalMesher([1] * 2).build(ot.Interval([-H, 0.0], [1.0, H]))
+bigB = ot.IntervalMesher([1] * 2).build(ot.Interval([0.0, 0.0], [H, H]))
+unit = ot.IntervalMesher([1] * 2).build(ot.Interval([0.0, 0.0], [1.0, 1.0]))
+ott.assert_almost_equal(mesher.buildConvex([bigA, bigB, unit]).getVolume(), 1.0)
+ott.assert_almost_equal(
+    mesher.buildConvexTree([bigA.getVertices(), bigB.getVertices(), unit.getVertices()]).getSize(),
+    4,
+)
+print("ill-conditioned intermediate: unit square recovered")
+
+# 1-D: the intersection is a segment, which VolumeMesher rejects at its
+# intrinsic-dimension check; the assembly must build it directly.
+segA = ot.Mesh(ot.Sample([[0.0], [2.0]]), [[0, 1]])
+segB = ot.Mesh(ot.Sample([[1.0], [3.0]]), [[0, 1]])
+segment = mesher.buildConvex([segA, segB])
+ott.assert_almost_equal(segment.getVolume(), 1.0)
+print("1-D convex intersection:", segment)
+
+# a 2-D/3-D dimension mismatch must raise even when the grid would silently
+# drop the pair before the kernel can validate it
+tri2 = ot.Mesh(ot.Sample([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]), [[0, 1, 2]])
+box3 = ot.IntervalMesher([1] * 3).build(ot.Interval([0.0] * 3, [1.0] * 3))
+with ott.assert_raises(TypeError):
+    mesher.build([tri2, box3])
+print("dimension mismatch rejected")
+
+# a zero block size must raise instead of advancing by zero forever
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-BlockSize", 0)
+with ott.assert_raises(TypeError):
+    mesher.buildConvex([boxA, boxC])
+ot.ResourceMap.SetAsUnsignedInteger("IntersectionMesher-BlockSize", 1 << 16)
+print("zero block size rejected")
+
 # Reset-proof: module keys survive ResourceMap.Reset()
 ot.ResourceMap.Reset()
 resetInter = mesher.build(

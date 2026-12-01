@@ -390,15 +390,16 @@ static void InsertGridPieces(const Sample & lower,
   }
 }
 
-// Deterministic candidate order: the cell scan emits pairs cell by cell, so
-// they are sorted back by (first index, second index), as the former global
-// key list did.
+// Deterministic candidate order: the dense policy walks n = j * n1 + i, so it
+// emits (0, 0), (1, 0), ... (n1 - 1, 0), (0, 1), ... Sorting by second index
+// then first reproduces that sequence, and the downstream assembly keeps the
+// same vertex encounter order whatever the path.
 static Bool PairLess(const Indices & first,
                      const Indices & second)
 {
-  if (first[0] != second[0])
-    return first[0] < second[0];
-  return first[1] < second[1];
+  if (first[1] != second[1])
+    return first[1] < second[1];
+  return first[0] < second[0];
 }
 
 // Candidate (i, j) pairs with overlapping bounding boxes, as Indices of
@@ -456,12 +457,44 @@ static Collection<Indices> ComputeCandidatePairs(const Collection<Sample> & piec
   UnsignedInteger totalCells = 1;
   while ((cellsPerDim > 1) && GridSizeExceedsCap(cellsPerDim, dimension, 65536, totalCells))
     cellsPerDim /= 2;
+  // The loop may leave the count of a rejected, finer subdivision: in
+  // dimension 64 a rejected two-cells-per-axis attempt leaves 65536, and
+  // halving to one exits without refreshing it, so both sides would allocate
+  // 65536 buckets for a single-cell grid. Recompute the accepted count.
+  GridSizeExceedsCap(cellsPerDim, dimension, 65536, totalCells);
   Point cellSize(dimension);
+  Bool finiteGrid = true;
   for (UnsignedInteger k = 0; k < dimension; ++ k)
   {
-    cellSize[k] = (globalUpper[k] - globalLower[k]) / cellsPerDim;
-    if (!(cellSize[k] > 0.0))
+    const Scalar extent = globalUpper[k] - globalLower[k];
+    if (std::isfinite(extent) && (extent > 0.0))
+      cellSize[k] = extent / cellsPerDim;
+    else
+    {
+      // Degenerate axis (every piece shares the coordinate): unit cell.
       cellSize[k] = 1.0;
+      // A non-finite extent has no usable grid index: the normalized
+      // coordinate below would be inf / inf = NaN, and casting a NaN to
+      // UnsignedInteger is undefined behaviour.
+      finiteGrid = finiteGrid && std::isfinite(extent);
+    }
+    if (!(std::isfinite(cellSize[k]) && (cellSize[k] > 0.0)))
+      finiteGrid = false;
+  }
+  if (!finiteGrid)
+  {
+    // The grid is only an accelerator: fall back to the dense enumeration,
+    // exactly as the small-product path, instead of computing an undefined
+    // index from an overflowed extent or an underflowed cell width.
+    for (UnsignedInteger i = 0; i < n1; ++ i)
+      for (UnsignedInteger j = 0; j < n2; ++ j)
+      {
+        Indices pair(2);
+        pair[0] = i;
+        pair[1] = j;
+        pairs.add(pair);
+      }
+    return pairs;
   }
   std::vector<UnsignedInteger> strides(dimension, 1);
   for (UnsignedInteger k = 1; k < dimension; ++ k)
@@ -485,9 +518,6 @@ static Collection<Indices> ComputeCandidatePairs(const Collection<Sample> & piec
   std::vector<Bool> isGlobal1(n1, false);
   for (UnsignedInteger g = 0; g < global1.size(); ++ g)
     isGlobal1[global1[g]] = true;
-  std::vector<Bool> isGlobal2(n2, false);
-  for (UnsignedInteger g = 0; g < global2.size(); ++ g)
-    isGlobal2[global2[g]] = true;
 
   // Emit each candidate pair exactly once, directly, without accumulating a
   // global key list: a piece spanning several cells is paired once from the
@@ -526,14 +556,14 @@ static Collection<Indices> ComputeCandidatePairs(const Collection<Sample> & piec
       }
     }
   }
-  // Pieces spanning too many cells are paired with the whole other side; each
-  // such pair is emitted once by excluding the global pieces of the other
-  // side from the complementary loop.
+  // Pieces spanning too many cells are paired with the whole other side. The
+  // first loop covers every right-hand piece, including another global one:
+  // neither global piece can be seen by the cell scan, so a global/global
+  // pair would otherwise never be emitted. The second loop excludes the
+  // left-hand global pieces, so each pair is emitted exactly once.
   for (UnsignedInteger g = 0; g < global1.size(); ++ g)
     for (UnsignedInteger j = 0; j < n2; ++ j)
     {
-      if (isGlobal2[j])
-        continue;
       Indices pair(2);
       pair[0] = global1[g];
       pair[1] = j;
@@ -656,10 +686,24 @@ static Collection<Sample> IntersectPieceLists(const IntersectionMesher & mesher,
       dense2.add(pieces2[j]);
   if (!dense1.getSize() || !dense2.getSize())
     return result;
+  // Validate the dimensions before the grid can filter a mismatched pair out:
+  // the dense path rejects the pair in buildConvexSample, while the grid
+  // compares only the axes of the first piece and would silently drop it,
+  // returning an empty mesh instead of the dimension error.
+  const UnsignedInteger dimension = dense1[0].getDimension();
+  for (UnsignedInteger i = 0; i < dense1.getSize(); ++ i)
+    if (dense1[i].getDimension() != dimension)
+      throw InvalidArgumentException(HERE) << "IntersectionMesher expected vertices of same dimension";
+  for (UnsignedInteger j = 0; j < dense2.getSize(); ++ j)
+    if (dense2[j].getDimension() != dimension)
+      throw InvalidArgumentException(HERE) << "IntersectionMesher expected vertices of same dimension";
   const Collection<Sample> & kept1 = dense1;
   const Collection<Sample> & kept2 = dense2;
   const UnsignedInteger toDoSize = kept1.getSize() * kept2.getSize();
   const UnsignedInteger blockSize = GetUIntKey("IntersectionMesher-BlockSize", 1 << 16);
+  // A zero block makes the loops below advance by zero and never terminate.
+  if (blockSize == 0)
+    throw InvalidArgumentException(HERE) << "The IntersectionMesher-BlockSize resource must be strictly positive";
   const UnsignedInteger gridThreshold = GetUIntKey("IntersectionMesher-GridThreshold", 1 << 10);
   if (toDoSize > gridThreshold)
   {
@@ -830,11 +874,62 @@ String cdd_error_to_string(const dd_ErrorType err)
 
 // Assemble convex pieces into a mesh: single piece via hull+volume mesher
 // (few tetrahedra), several via per-piece Delaunay plus union
+// One-dimensional assembly: a convex piece is a segment, which the volume
+// meshers reject at their intrinsic-dimension check.  The pieces of a union
+// are disjoint intervals, but overlapping or coincident inputs merge into a
+// single segment so the union is not counted twice.
+static Mesh AssembleSegments(const Collection<Sample> & pieces)
+{
+  std::vector< std::pair<Scalar, Scalar> > intervals;
+  for (UnsignedInteger i = 0; i < pieces.getSize(); ++ i)
+  {
+    if (!pieces[i].getSize())
+      continue;
+    const Scalar lower = pieces[i].getMin()[0];
+    const Scalar upper = pieces[i].getMax()[0];
+    if (upper > lower)
+      intervals.push_back(std::make_pair(lower, upper));
+  }
+  if (intervals.empty())
+    return Mesh(Sample(0, 1));
+  std::sort(intervals.begin(), intervals.end());
+  std::vector< std::pair<Scalar, Scalar> > merged;
+  Scalar mergedLower = intervals[0].first;
+  Scalar mergedUpper = intervals[0].second;
+  for (std::size_t i = 1; i < intervals.size(); ++ i)
+  {
+    // `<=` merges touching intervals, as their common endpoint carries no
+    // length.
+    if (intervals[i].first <= mergedUpper)
+    {
+      mergedUpper = std::max(mergedUpper, intervals[i].second);
+      continue;
+    }
+    merged.push_back(std::make_pair(mergedLower, mergedUpper));
+    mergedLower = intervals[i].first;
+    mergedUpper = intervals[i].second;
+  }
+  merged.push_back(std::make_pair(mergedLower, mergedUpper));
+  const UnsignedInteger segmentCount = merged.size();
+  Sample vertices(2 * segmentCount, 1);
+  IndicesCollection simplices(segmentCount, 2);
+  for (UnsignedInteger i = 0; i < segmentCount; ++ i)
+  {
+    vertices(2 * i, 0) = merged[i].first;
+    vertices(2 * i + 1, 0) = merged[i].second;
+    simplices(i, 0) = 2 * i;
+    simplices(i, 1) = 2 * i + 1;
+  }
+  return Mesh(vertices, simplices);
+}
+
 static Mesh AssembleConvexPieces(const Collection<Sample> & pieces,
                                  const UnsignedInteger dimension)
 {
   if (!pieces.getSize())
     return Mesh(Sample(0, dimension));
+  if (dimension == 1)
+    return AssembleSegments(pieces);
   if (pieces.getSize() == 1)
     return VolumeMesher().build(ConvexHullMesher().build(pieces[0]));
   CloudMesher cloudMesher;
@@ -872,7 +967,26 @@ Mesh IntersectionMesher::buildConvex(const Collection<Mesh> & coll) const
       return Mesh(Sample(0, dimension));
     current = IntersectPieceLists(*this, current, next);
     if (!current.getSize())
-      return Mesh(Sample(0, dimension));
+    {
+      // The pairwise kernel drops an intersection whose vertices do not span
+      // the ambient dimension. That is a conditioning test, not a proof of
+      // emptiness: an ill-conditioned intermediate can be clipped to a
+      // well-conditioned set by a later input. Re-enumerate every convex
+      // input in one pass and let the final dimensionality filter decide.
+      SampleCollection allPieces(0);
+      for (UnsignedInteger k = 0; k < size; ++ k)
+      {
+        const Sample reduced(ReduceConvexCloud(coll[k].getVertices()));
+        if (!reduced.getSize())
+          return Mesh(Sample(0, dimension));
+        allPieces.add(reduced);
+      }
+      const Sample total(buildConvexSample(allPieces));
+      Collection<Sample> totalPieces(0);
+      if (total.getSize())
+        totalPieces.add(total);
+      return AssembleConvexPieces(totalPieces, dimension);
+    }
   }
   return AssembleConvexPieces(current, dimension);
 }
@@ -1062,9 +1176,12 @@ Sample IntersectionMesher::buildConvexTree(const SampleCollection & coll) const
     for (UnsignedInteger i = 0; i < next.getSize(); ++ i)
     {
       // Same invariant per level: one empty pair intersection empties the
-      // conjunction, so it cannot be pruned like an empty disjunct.
+      // conjunction, so it cannot be pruned like an empty disjunct. A pair
+      // result can also be dropped for ill-conditioning rather than for
+      // emptiness, so on an empty pair one enumeration over the full
+      // conjunctive list decides, as in buildConvex.
       if (next[i].getSize() == 0)
-        return Sample(0, dimension);
+        return buildConvexSample(coll);
       current.add(next[i]);
     }
   }

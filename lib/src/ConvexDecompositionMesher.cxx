@@ -742,10 +742,54 @@ Collection<Mesh> ConvexDecompositionMesher::build(const Mesh & mesh) const
 /* Check if mesh is convex */
 Bool ConvexDecompositionMesher::IsConvex(const Mesh & mesh)
 {
-  CloudMesher mesher;
-  const Scalar vm = mesh.getVolume();
-  const Scalar vc = mesher.build(mesh.getVertices()).getVolume();
-  return (vc > 0.0) && (std::abs((vm - vc) / vc) < std::sqrt(SpecFunc::Precision));
+  const Sample meshVertices(mesh.getVertices());
+  const UnsignedInteger dimension = mesh.getDimension();
+  if (!dimension || !mesh.getSimplicesNumber() || (meshVertices.getSize() < dimension + 1))
+    return false;
+  // A convex mesh fills its own convex hull exactly.  Comparing the two
+  // volumes is therefore an exact criterion in real arithmetic: the mesh is
+  // contained in its hull, so any positive-volume part it omits (an interior
+  // hole, a notch) lowers its volume.  CloudMesher triangulates the whole
+  // point set, so its volume is the hull volume whether or not the cloud
+  // contains interior points; a hull-face extractor would instead return each
+  // two-dimensional face twice and double the volume.
+  Scalar hullVolume = 0.0;
+  try
+  {
+    hullVolume = CloudMesher().build(meshVertices).getVolume();
+  }
+  catch (const std::exception &)
+  {
+    // Points that do not span the ambient dimension (a surface patch, a
+    // degenerate set) cannot be certified convex.
+    return false;
+  }
+  if (!(hullVolume > 0.0))
+    return false;
+  // Both volumes are sums of non-negative simplex volumes, so the only
+  // admissible discrepancy is rounding: each summand is a determinant scaled
+  // by 1/d!, whose computed error is bounded by a small multiple of
+  // d! * eps * (coordinate scale)^d.  Relative-to-volume tolerances are wrong
+  // here: an ill-conditioned simplex has an arbitrarily small volume and
+  // comparing against it would reject an exactly convex mesh.  The former
+  // test used a relative sqrt(eps) margin (~1e-8) and accepted a hole of
+  // relative area 1e-10 as convex; the callers then replaced the mesh by its
+  // hull and filled the hole.
+  const Point lower(meshVertices.getMin());
+  const Point upper(meshVertices.getMax());
+  Scalar boundingVolume = 1.0;
+  for (UnsignedInteger i = 0; i < dimension; ++ i)
+  {
+    const Scalar extent = upper[i] - lower[i];
+    if (!(extent > 0.0))
+      return false;
+    boundingVolume *= extent;
+  }
+  const Scalar roundingBound = SpecFunc::Precision
+                               * (mesh.getSimplicesNumber() + 1)
+                               * std::exp(SpecFunc::LogGamma(dimension + 2.0))
+                               * boundingVolume;
+  return std::abs(mesh.getVolume() - hullVolume) <= roundingBound;
 }
 
 /* Simplices decomposition flag */

@@ -250,7 +250,39 @@ for convex in decomposition:
     assert otmeshing.ConvexDecompositionMesher.IsConvex(convex)
 print("OK")
 
-# Error cases: empty mesh should return empty or raise
+# A small hole must not be certified convex: the previous relative sqrt(eps)
+# margin accepted the 1e-10 area deficit of a 1e-5 square hole, and the hull
+# fast paths then filled it.
+holeSide = 0.5e-5
+holeVertices = [
+    [0.0, 0.0],
+    [1.0, 0.0],
+    [1.0, 1.0],
+    [0.0, 1.0],
+    [0.5 - holeSide, 0.5 - holeSide],
+    [0.5 + holeSide, 0.5 - holeSide],
+    [0.5 + holeSide, 0.5 + holeSide],
+    [0.5 - holeSide, 0.5 + holeSide],
+]
+holeSimplices = [
+    [0, 1, 5],
+    [0, 5, 4],
+    [1, 2, 6],
+    [1, 6, 5],
+    [2, 3, 7],
+    [2, 7, 6],
+    [3, 0, 4],
+    [3, 4, 7],
+]
+holeMesh = ot.Mesh(holeVertices, holeSimplices)
+print("hole mesh volume", holeMesh.getVolume())
+assert not otmeshing.ConvexDecompositionMesher.IsConvex(holeMesh)
+inside = ot.IntervalMesher([1] * 2).build(
+    ot.Interval([0.5 - holeSide / 2.0] * 2, [0.5 + holeSide / 2.0] * 2)
+)
+holeIntersection = otmeshing.IntersectionMesher().build([holeMesh, inside])
+ott.assert_almost_equal(holeIntersection.getVolume(), 0.0)
+print("small hole detected, intersection with its interior is empty")
 print("--- Empty mesh (single vertex) ---")
 try:
     empty = ot.Mesh([[0.0]])
