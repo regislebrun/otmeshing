@@ -68,6 +68,8 @@ print("OK")
 print("--- computeMesh ---")
 computed_mesh = cyl_square.computeMesh()
 assert computed_mesh.getVerticesNumber() > 0
+assert computed_mesh.isValid()
+ott.assert_almost_equal(computed_mesh.getVolume(), cyl_square.getVolume())
 print("OK")
 
 # Test string representation

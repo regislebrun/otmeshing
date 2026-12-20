@@ -24,6 +24,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <unordered_map>
 #include <vector>
 
 #include "otmeshing/IntersectionMesher.hxx"
@@ -1188,6 +1191,368 @@ Sample IntersectionMesher::buildConvexTree(const SampleCollection & coll) const
   return current[0];
 }
 
+// True when an interval intersection has no positive extent in some
+// bounded direction (touching boxes carry zero volume and are treated as
+// empty, consistently with the convex-kernel bounding-box pruning).
+static Bool IsIntervalIntersectionEmpty(const Interval & interval)
+{
+  const UnsignedInteger dimension = interval.getDimension();
+  const Point lower(interval.getLowerBound());
+  const Point upper(interval.getUpperBound());
+  const Interval::BoolCollection finiteLower(interval.getFiniteLowerBound());
+  const Interval::BoolCollection finiteUpper(interval.getFiniteUpperBound());
+  for (UnsignedInteger k = 0; k < dimension; ++ k)
+    if (finiteLower[k] && finiteUpper[k] && !(lower[k] < upper[k]))
+      return true;
+  return false;
+}
+
+// Reorder the axes of an interval: new axis k is old axis permutation[k].
+static Interval ReorderInterval(const Interval & interval,
+                                const Indices & permutation)
+{
+  const UnsignedInteger dimension = interval.getDimension();
+  const Point lower(interval.getLowerBound());
+  const Point upper(interval.getUpperBound());
+  const Interval::BoolCollection finiteLower(interval.getFiniteLowerBound());
+  const Interval::BoolCollection finiteUpper(interval.getFiniteUpperBound());
+  Point reorderedLower(dimension);
+  Point reorderedUpper(dimension);
+  Interval::BoolCollection reorderedFiniteLower(dimension);
+  Interval::BoolCollection reorderedFiniteUpper(dimension);
+  for (UnsignedInteger k = 0; k < dimension; ++ k)
+  {
+    const UnsignedInteger j = permutation[k];
+    reorderedLower[k] = lower[j];
+    reorderedUpper[k] = upper[j];
+    reorderedFiniteLower[k] = finiteLower[j];
+    reorderedFiniteUpper[k] = finiteUpper[j];
+  }
+  return Interval(reorderedLower, reorderedUpper,
+                  reorderedFiniteLower, reorderedFiniteUpper);
+}
+
+// Cylinder factorization applies when all cylinders share the same injection
+// coordinate set (possibly in a different order). The canonical injection is
+// sorted; the returned permutation maps canonical axes to a cylinder's axes.
+static Bool FindCommonInjection(const Collection<Cylinder> & coll,
+                                Indices & canonicalInjection)
+{
+  canonicalInjection = Indices();
+  if (!coll.getSize())
+    return true;
+  canonicalInjection = coll[0].getInjection();
+  std::sort(canonicalInjection.begin(), canonicalInjection.end());
+  const UnsignedInteger extensionDimension = canonicalInjection.getSize();
+  for (UnsignedInteger i = 1; i < coll.getSize(); ++ i)
+  {
+    const Indices injection(coll[i].getInjection());
+    if (injection.getSize() != extensionDimension)
+      return false;
+    Indices sortedInjection(injection);
+    std::sort(sortedInjection.begin(), sortedInjection.end());
+    for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+      if (sortedInjection[k] != canonicalInjection[k])
+        return false;
+  }
+  return true;
+}
+
+static Indices InjectionPermutation(const Indices & injection,
+                                    const Indices & canonicalInjection)
+{
+  const UnsignedInteger extensionDimension = canonicalInjection.getSize();
+  Indices permutation(extensionDimension);
+  for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+  {
+    UnsignedInteger found = extensionDimension;
+    for (UnsignedInteger j = 0; j < extensionDimension; ++ j)
+      if (injection[j] == canonicalInjection[k])
+      {
+        found = j;
+        break;
+      }
+    if (found == extensionDimension)
+      throw InvalidArgumentException(HERE) << "Injection is not compatible with the common injection";
+    permutation[k] = found;
+  }
+  return permutation;
+}
+
+// Embed the Cartesian product of a base vertex cloud with the corners of an
+// extension box into the cylinder ambient space. Only the box corners are
+// needed for a convex hull: interior grid points are convex combinations of
+// them, so the full tensor-product grid is never materialized.
+static Sample CombineBaseAndCorners(const Sample & baseVertices,
+                                    const Interval & extension,
+                                    const Indices & injection)
+{
+  const UnsignedInteger baseDimension = baseVertices.getDimension();
+  const UnsignedInteger extensionDimension = extension.getDimension();
+  const UnsignedInteger dimension = baseDimension + extensionDimension;
+  if ((injection.getSize() != extensionDimension) || !injection.check(dimension))
+    throw InvalidArgumentException(HERE) << "Injection is not compatible with base and extension dimensions";
+  const Indices complement(injection.complement(dimension));
+  const Point lower(extension.getLowerBound());
+  const Point upper(extension.getUpperBound());
+  const Interval::BoolCollection finiteLower(extension.getFiniteLowerBound());
+  const Interval::BoolCollection finiteUpper(extension.getFiniteUpperBound());
+  for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+    if (!finiteLower[k] || !finiteUpper[k])
+      throw InvalidArgumentException(HERE) << "Cylinder extension must be bounded";
+  UnsignedInteger cornerCount = 1;
+  for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+  {
+    if (cornerCount > std::numeric_limits<UnsignedInteger>::max() / 2)
+      throw InvalidArgumentException(HERE) << "Cylinder extension dimension is too large";
+    cornerCount *= 2;
+  }
+  Sample result(0, dimension);
+  for (UnsignedInteger i = 0; i < baseVertices.getSize(); ++ i)
+    for (UnsignedInteger mask = 0; mask < cornerCount; ++ mask)
+    {
+      Point point(dimension);
+      for (UnsignedInteger j = 0; j < baseDimension; ++ j)
+        point[complement[j]] = baseVertices(i, j);
+      for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+        point[injection[k]] = ((mask >> k) & 1u) ? upper[k] : lower[k];
+      result.add(point);
+    }
+  return result;
+}
+
+// Intersect a collection of full-dimensional base meshes (union semantics
+// within a mesh, conjunction across meshes), returning convex pieces in the
+// base dimension. This is the cylinder algorithm applied in the lower
+// dimension b instead of the ambient dimension b+e.
+static Collection<Sample> IntersectBodies(const IntersectionMesher & mesher,
+                                          const Collection<Mesh> & bodies,
+                                          const Bool useSimplicesDecomposition)
+{
+  const UnsignedInteger size = bodies.getSize();
+  if (!size)
+    return Collection<Sample>(0);
+  Collection<Sample> unionCurrent;
+  Indices nonConvex;
+  for (UnsignedInteger i = 0; i < size; ++ i)
+  {
+    if (bodies[i].getSimplicesNumber() && (bodies[i].isConvex() || ConvexDecompositionMesher::IsConvex(bodies[i])))
+      unionCurrent.add(ReduceConvexCloud(bodies[i].getVertices()));
+    else
+      nonConvex.add(i);
+  }
+  if (unionCurrent.getSize() > 1)
+  {
+    const Sample convexIntersection(mesher.buildConvexSample(unionCurrent));
+    if (!convexIntersection.getSize())
+      return Collection<Sample>(0);
+    unionCurrent = {convexIntersection};
+  }
+
+  ConvexDecompositionMesher convexDecompositionMesher;
+  convexDecompositionMesher.setUseSimplicesDecomposition(useSimplicesDecomposition);
+  const UnsignedInteger nonConvexSize = nonConvex.getSize();
+  UnsignedInteger startNonConvex = 0;
+  if (nonConvexSize == size)
+  {
+    const Collection<Mesh> baseDecomposition(convexDecompositionMesher.build(bodies[nonConvex[0]]));
+    for (UnsignedInteger j = 0; j < baseDecomposition.getSize(); ++ j)
+      if (baseDecomposition[j].getSimplicesNumber())
+        unionCurrent.add(baseDecomposition[j].getVertices());
+    startNonConvex = 1;
+  }
+
+  for (UnsignedInteger i = startNonConvex; i < nonConvexSize; ++ i)
+  {
+    Collection<Sample> unionNext;
+    const Collection<Mesh> baseDecomposition(convexDecompositionMesher.build(bodies[nonConvex[i]]));
+    for (UnsignedInteger j = 0; j < baseDecomposition.getSize(); ++ j)
+      if (baseDecomposition[j].getSimplicesNumber())
+        unionNext.add(baseDecomposition[j].getVertices());
+    unionCurrent = IntersectPieceLists(mesher, unionCurrent, unionNext);
+    if (!unionCurrent.getSize())
+      return Collection<Sample>(0);
+  }
+  return unionCurrent;
+}
+
+struct PrismVertex
+{
+  UnsignedInteger baseVertex = 0;
+  uint64_t gridIndex = 0;
+};
+
+struct PrismVertexKey
+{
+  UnsignedInteger baseVertex;
+  uint64_t gridIndex;
+
+  Bool operator==(const PrismVertexKey & other) const
+  {
+    return (baseVertex == other.baseVertex) && (gridIndex == other.gridIndex);
+  }
+};
+
+struct PrismVertexKeyHash
+{
+  std::size_t operator()(const PrismVertexKey & key) const
+  {
+    uint64_t h = key.gridIndex * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<uint64_t>(key.baseVertex) * 0xbf58476d1ce4e5b9ULL + (h << 6) + (h >> 2);
+    return static_cast<std::size_t>(h ^ (h >> 32));
+  }
+};
+
+static Bool PrismVertexLess(const PrismVertex & a, const PrismVertex & b)
+{
+  if (a.baseVertex != b.baseVertex)
+    return a.baseVertex < b.baseVertex;
+  return a.gridIndex < b.gridIndex;
+}
+
+// Lazy tensor-product meshing: given a base mesh in dimension b and an
+// extension box in dimension e, triangulate every prism (base simplex times
+// extension grid cell) by iterated staircase extrusion. The triangulation is
+// conforming across shared base facets and extension cells because each
+// simplex is ordered by a global vertex key before each extrusion. Output
+// vertices are created only when a final simplex references them.
+static Mesh BuildPrismMesh(const Mesh & baseMesh,
+                           const Interval & extension,
+                           const Indices & injection,
+                           const UnsignedInteger discretization)
+{
+  const UnsignedInteger baseDimension = baseMesh.getDimension();
+  const UnsignedInteger extensionDimension = extension.getDimension();
+  const UnsignedInteger dimension = baseDimension + extensionDimension;
+  if ((injection.getSize() != extensionDimension) || !injection.check(dimension))
+    throw InvalidArgumentException(HERE) << "Injection is not compatible with base and extension dimensions";
+  if ((extensionDimension > 0) && (discretization == 0))
+    throw InvalidArgumentException(HERE) << "Cylinder discretization must be positive";
+  const Indices complement(injection.complement(dimension));
+  const Point lower(extension.getLowerBound());
+  const Point upper(extension.getUpperBound());
+  const Interval::BoolCollection finiteLower(extension.getFiniteLowerBound());
+  const Interval::BoolCollection finiteUpper(extension.getFiniteUpperBound());
+  std::vector< std::vector<Scalar> > gridValues(extensionDimension);
+  for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+  {
+    if (!finiteLower[k] || !finiteUpper[k])
+      throw InvalidArgumentException(HERE) << "Cylinder extension must be bounded";
+    gridValues[k].resize(discretization + 1);
+    for (UnsignedInteger i = 0; i <= discretization; ++ i)
+      gridValues[k][i] = lower[k] + (upper[k] - lower[k]) * (1.0 * i / discretization);
+  }
+
+  // Grid strides: axis 0 is the most significant digit so gridIndex order
+  // matches lexicographic order on grid coordinates.
+  std::vector<uint64_t> strides(extensionDimension, 1);
+  uint64_t gridVerticesPerAxis = discretization + 1;
+  uint64_t totalGridVertices = 1;
+  for (UnsignedInteger k = extensionDimension; k-- > 0;)
+  {
+    strides[k] = totalGridVertices;
+    if (totalGridVertices > std::numeric_limits<uint64_t>::max() / gridVerticesPerAxis)
+      throw InvalidArgumentException(HERE) << "Cylinder extension grid is too large";
+    totalGridVertices *= gridVerticesPerAxis;
+  }
+  uint64_t totalCells = 1;
+  for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+  {
+    if (totalCells > std::numeric_limits<uint64_t>::max() / discretization)
+      throw InvalidArgumentException(HERE) << "Cylinder extension grid is too large";
+    totalCells *= discretization;
+  }
+
+  const Sample baseVertices(baseMesh.getVertices());
+  const IndicesCollection baseSimplices(baseMesh.getSimplices());
+  const UnsignedInteger baseSimplicesNumber = baseSimplices.getSize();
+  Sample outputVertices(0, dimension);
+  std::unordered_map<PrismVertexKey, UnsignedInteger, PrismVertexKeyHash> vertexMap;
+  Collection<Indices> outputSimplices;
+
+  auto getVertexIndex = [&](const UnsignedInteger baseVertex, const uint64_t gridIndex) -> UnsignedInteger
+  {
+    const PrismVertexKey key{baseVertex, gridIndex};
+    const auto found = vertexMap.find(key);
+    if (found != vertexMap.end())
+      return found->second;
+    Point point(dimension);
+    for (UnsignedInteger j = 0; j < baseDimension; ++ j)
+      point[complement[j]] = baseVertices(baseVertex, j);
+    for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+    {
+      const UnsignedInteger gridCoordinate = static_cast<UnsignedInteger>((gridIndex / strides[k]) % (discretization + 1));
+      point[injection[k]] = gridValues[k][gridCoordinate];
+    }
+    const UnsignedInteger index = outputVertices.getSize();
+    outputVertices.add(point);
+    vertexMap.emplace(key, index);
+    return index;
+  };
+
+  for (UnsignedInteger s = 0; s < baseSimplicesNumber; ++ s)
+  {
+    std::vector<PrismVertex> baseSimplex(baseDimension + 1);
+    for (UnsignedInteger j = 0; j <= baseDimension; ++ j)
+      baseSimplex[j].baseVertex = baseSimplices(s, j);
+    std::vector<UnsignedInteger> cellCoordinate(extensionDimension, 0);
+    for (uint64_t cellIndex = 0; cellIndex < totalCells; ++ cellIndex)
+    {
+      uint64_t cellGridIndex = 0;
+      for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+        cellGridIndex += static_cast<uint64_t>(cellCoordinate[k]) * strides[k];
+      std::vector<PrismVertex> initialSimplex(baseSimplex.size());
+      for (UnsignedInteger j = 0; j < baseSimplex.size(); ++ j)
+        initialSimplex[j] = PrismVertex{baseSimplex[j].baseVertex, cellGridIndex};
+      std::vector< std::vector<PrismVertex> > current(1, initialSimplex);
+      for (UnsignedInteger axis = 0; axis < extensionDimension; ++ axis)
+      {
+        std::vector< std::vector<PrismVertex> > next;
+        for (auto & currentSimplex : current)
+        {
+          std::sort(currentSimplex.begin(), currentSimplex.end(), PrismVertexLess);
+          const UnsignedInteger currentDimension = currentSimplex.size() - 1;
+          for (UnsignedInteger r = 0; r <= currentDimension; ++ r)
+          {
+            std::vector<PrismVertex> extruded;
+            extruded.reserve(currentDimension + 2);
+            for (UnsignedInteger i = 0; i <= r; ++ i)
+              extruded.push_back(currentSimplex[i]);
+            for (UnsignedInteger i = r; i <= currentDimension; ++ i)
+            {
+              PrismVertex top(currentSimplex[i]);
+              top.gridIndex += strides[axis];
+              extruded.push_back(top);
+            }
+            next.push_back(std::move(extruded));
+          }
+        }
+        current = std::move(next);
+      }
+      for (const auto & finalSimplex : current)
+      {
+        Indices simplex(dimension + 1);
+        for (UnsignedInteger j = 0; j <= dimension; ++ j)
+          simplex[j] = getVertexIndex(finalSimplex[j].baseVertex, finalSimplex[j].gridIndex);
+        outputSimplices.add(simplex);
+      }
+      for (UnsignedInteger k = 0; k < extensionDimension; ++ k)
+      {
+        ++ cellCoordinate[k];
+        if (cellCoordinate[k] < discretization)
+          break;
+        cellCoordinate[k] = 0;
+      }
+    }
+  }
+
+  Mesh result(outputVertices, IndicesCollection(outputSimplices));
+  if (result.getSimplicesNumber())
+    result.fixOrientation();
+  result.setIsConvex(baseMesh.isConvex());
+  return result;
+}
+
 // we intersect the convex cylinders in one pass first (if any) to initialize a list of unions of convexes represented as their vertices
 // the main loop iterates the list of non-convex cylinders, with each cylinder is decomposed as a union of convexes
 // if there were no convex cylinders at the previous step we decompose the first non-convex cylinder to initialize the list of unions
@@ -1201,14 +1566,49 @@ Collection<Sample> IntersectionMesher::buildCylinderConvex(const Collection<Cyli
   const UnsignedInteger size = coll.getSize();
   if (size == 0)
     return Collection<Sample>(0);
+  const UnsignedInteger dimension = coll[0].getDimension();
+  for (UnsignedInteger i = 1; i < size; ++ i)
+    if (coll[i].getDimension() != dimension)
+      throw InvalidArgumentException(HERE) << "IntersectionMesher expected cylinders of same dimension";
 
+  Indices canonicalInjection;
+  if (FindCommonInjection(coll, canonicalInjection))
+  {
+    // Factorization: (B1 x E1) cap ... cap (Bn x En)
+    //             = (B1 cap ... cap Bn) x (E1 cap ... cap En).
+    Interval extension;
+    Collection<Mesh> bases(size);
+    for (UnsignedInteger i = 0; i < size; ++ i)
+    {
+      const Cylinder & cylinder = coll[i];
+      const Indices permutation(InjectionPermutation(cylinder.getInjection(), canonicalInjection));
+      const Interval reordered(ReorderInterval(cylinder.getExtension(), permutation));
+      if (i == 0)
+        extension = reordered;
+      else
+        extension = extension.intersect(reordered);
+      bases[i] = cylinder.getBase();
+    }
+    if (IsIntervalIntersectionEmpty(extension))
+      return Collection<Sample>(0);
+    const Collection<Sample> basePieces(IntersectBodies(*this, bases, useSimplicesDecomposition_));
+    Collection<Sample> result(0);
+    for (UnsignedInteger j = 0; j < basePieces.getSize(); ++ j)
+      if (basePieces[j].getSize())
+        result.add(CombineBaseAndCorners(basePieces[j], extension, canonicalInjection));
+    return result;
+  }
+
+  // Mixed injections: keep the general ambient-dimension convex intersection.
   // intersect all convex cylinders first
   Collection<Sample> unionCurrent;
   Indices nonConvex;
   for (UnsignedInteger i = 0; i < size; ++ i)
   {
     if (coll[i].isConvex())
-      unionCurrent.add(coll[i].getVertices());
+      unionCurrent.add(CombineBaseAndCorners(coll[i].getBase().getVertices(),
+                                             coll[i].getExtension(),
+                                             coll[i].getInjection()));
     else
       nonConvex.add(i);
   }
@@ -1232,13 +1632,10 @@ Collection<Sample> IntersectionMesher::buildCylinderConvex(const Collection<Cyli
     const Collection<Mesh> baseDecomposition(convexDecompositionMesher.build(cylinder0.getBase()));
 
     for (UnsignedInteger j = 0; j < baseDecomposition.getSize(); ++ j)
-    {
-      const Cylinder cylinder0J(baseDecomposition[j],
-                                cylinder0.getExtension(),
-                                cylinder0.getInjection(),
-                                cylinder0.getDiscretization());
-      unionCurrent.add(cylinder0J.getVertices());
-    }
+      if (baseDecomposition[j].getSimplicesNumber())
+        unionCurrent.add(CombineBaseAndCorners(baseDecomposition[j].getVertices(),
+                                               cylinder0.getExtension(),
+                                               cylinder0.getInjection()));
 
     // start at index 1
     startNonConvex = 1;
@@ -1252,13 +1649,10 @@ Collection<Sample> IntersectionMesher::buildCylinderConvex(const Collection<Cyli
     const Cylinder cylinderI(coll[nonConvex[i]]);
     const Collection<Mesh> baseDecomposition(convexDecompositionMesher.build(cylinderI.getBase()));
     for (UnsignedInteger j = 0; j < baseDecomposition.getSize(); ++ j)
-    {
-      const Cylinder cylinderIJ(baseDecomposition[j],
-                                cylinderI.getExtension(),
-                                cylinderI.getInjection(),
-                                cylinderI.getDiscretization());
-      unionNext.add(cylinderIJ.getVertices());
-    }
+      if (baseDecomposition[j].getSimplicesNumber())
+        unionNext.add(CombineBaseAndCorners(baseDecomposition[j].getVertices(),
+                                            cylinderI.getExtension(),
+                                            cylinderI.getInjection()));
 
     // loop over intersections (dense or AABB-grid candidates)
     unionCurrent = IntersectPieceLists(*this, unionCurrent, unionNext);
@@ -1274,15 +1668,57 @@ Collection<Sample> IntersectionMesher::buildCylinderConvex(const Collection<Cyli
 // intersect cylinders and assemble into a single mesh
 Mesh IntersectionMesher::buildCylinder(const Collection<Cylinder> & coll) const
 {
+  const UnsignedInteger size = coll.getSize();
+  if (size == 0)
+    return Mesh(Sample(0, 0));
+  const UnsignedInteger dimension = coll[0].getDimension();
+  for (UnsignedInteger i = 1; i < size; ++ i)
+    if (coll[i].getDimension() != dimension)
+      throw InvalidArgumentException(HERE) << "IntersectionMesher expected cylinders of same dimension";
+
+  Indices canonicalInjection;
+  if (FindCommonInjection(coll, canonicalInjection))
+  {
+    Interval extension;
+    UnsignedInteger discretization = 0;
+    Collection<Mesh> bases(size);
+    for (UnsignedInteger i = 0; i < size; ++ i)
+    {
+      const Cylinder & cylinder = coll[i];
+      const Indices permutation(InjectionPermutation(cylinder.getInjection(), canonicalInjection));
+      const Interval reordered(ReorderInterval(cylinder.getExtension(), permutation));
+      if (i == 0)
+        extension = reordered;
+      else
+        extension = extension.intersect(reordered);
+      bases[i] = cylinder.getBase();
+      discretization = std::max(discretization, cylinder.getDiscretization());
+    }
+    if (IsIntervalIntersectionEmpty(extension))
+      return Mesh(Sample(0, dimension));
+    Mesh baseMesh;
+    if (size == 1)
+      baseMesh = bases[0];
+    else
+    {
+      const Collection<Sample> basePieces(IntersectBodies(*this, bases, useSimplicesDecomposition_));
+      if (!basePieces.getSize())
+        return Mesh(Sample(0, dimension));
+      baseMesh = AssembleConvexPieces(basePieces, bases[0].getDimension());
+    }
+    if (!baseMesh.getSimplicesNumber())
+      return Mesh(Sample(0, dimension));
+    return BuildPrismMesh(baseMesh, extension, canonicalInjection, discretization);
+  }
+
   const SampleCollection convexPieces = buildCylinderConvex(coll);
   if (!convexPieces.getSize())
-    return Mesh(Sample(0, coll.getSize() ? coll[0].getDimension() : 0));
+    return Mesh(Sample(0, dimension));
 
-  CloudMesher cloudMesher;
-  Collection<Mesh> collMesh(convexPieces.getSize());
-  for (UnsignedInteger i = 0; i < convexPieces.getSize(); ++ i)
-    collMesh[i] = cloudMesher.build(convexPieces[i]);
-  return UnionMesher().build(collMesh);
+  // Mixed injections: assemble the ambient-dimension convex pieces. A single
+  // piece goes through the convex hull + volume mesher, which discards
+  // near-duplicate vertices instead of producing welded sliver simplices.
+  return AssembleConvexPieces(convexPieces, dimension);
 }
 
 

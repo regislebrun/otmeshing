@@ -107,6 +107,17 @@ assert compressed.isValid()
 ott.assert_almost_equal(compressed.getVerticesNumber(), 4)
 ott.assert_almost_equal(compressed.getVolume(), 1.0)
 
+# 8b. CompressMesh: a simplex collapsed by vertex welding is dropped
+collapsedVertices = ot.Sample([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+collapsedSimplices = ot.IndicesCollection([[0, 1, 2], [0, 1, 3]])
+collapsedMesh = ot.Mesh(collapsedVertices, collapsedSimplices, False)
+compressedCollapsed = otmeshing.UnionMesher.CompressMesh(collapsedMesh)
+print(f"Collapsed simplex dropped: {compressedCollapsed}")
+assert compressedCollapsed.isValid()
+ott.assert_almost_equal(compressedCollapsed.getVerticesNumber(), 3)
+ott.assert_almost_equal(compressedCollapsed.getSimplicesNumber(), 1)
+ott.assert_almost_equal(compressedCollapsed.getVolume(), 0.5)
+
 # 9. build with a mesh that has an unused vertex
 union = mesher.build([mesh])
 print(f"Build with unused: {union}")

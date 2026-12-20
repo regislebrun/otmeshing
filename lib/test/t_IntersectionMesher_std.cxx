@@ -269,6 +269,33 @@ int main()
     assert_almost_equal(inter.getVolume(), expected.getVolume());
   }
 
+  // 15b. buildCylinder: common-injection factorization in 2D and 3D
+  {
+    const Mesh base1(IntervalMesher(Indices(1, 2)).build(Interval(Point({0.0}), Point({2.0}))));
+    const Mesh base2(IntervalMesher(Indices(1, 3)).build(Interval(Point({1.0}), Point({3.0}))));
+    const Cylinder cyl1(base1, Interval(Point({0.0}), Point({4.0})), Indices({1}), 2);
+    const Cylinder cyl2(base2, Interval(Point({2.0}), Point({5.0})), Indices({1}), 2);
+    const Mesh inter2(mesher.buildCylinder(CylinderCollection({cyl1, cyl2})));
+    std::cout << "Common-injection 2D cylinder intersection vol=" << inter2.getVolume() << std::endl;
+    assert_almost_equal(inter2.getVolume(), 2.0);
+    const Mesh single(cyl1.computeMesh());
+    assert_almost_equal(single.getVolume(), cyl1.getVolume());
+
+    const Mesh square1(IntervalMesher(Indices(2, 2)).build(Interval(Point({0.0, 0.0}), Point({2.0, 2.0}))));
+    const Mesh square2(IntervalMesher(Indices(2, 2)).build(Interval(Point({1.0, 1.0}), Point({3.0, 3.0}))));
+    const Cylinder cyl3(square1, Interval(Point({-1.0}), Point({1.0})), Indices({2}), 2);
+    const Cylinder cyl4(square2, Interval(Point({0.0}), Point({2.0})), Indices({2}), 2);
+    const Mesh inter3(mesher.buildCylinder(CylinderCollection({cyl3, cyl4})));
+    std::cout << "Common-injection 3D cylinder intersection vol=" << inter3.getVolume() << std::endl;
+    assert_almost_equal(inter3.getVolume(), 1.0);
+
+    const Cylinder cyl5(base1, Interval(Point({0.0, 10.0}), Point({4.0, 20.0})), Indices({1, 2}), 2);
+    const Cylinder cyl6(base2, Interval(Point({10.0, 2.0}), Point({20.0, 5.0})), Indices({2, 1}), 2);
+    const Mesh interPerm(mesher.buildCylinder(CylinderCollection({cyl5, cyl6})));
+    std::cout << "Permuted-injection 3D cylinder intersection vol=" << interPerm.getVolume() << std::endl;
+    assert_almost_equal(interPerm.getVolume(), 20.0);
+  }
+
   // 16. Recompress flag
   {
     IntersectionMesher m;

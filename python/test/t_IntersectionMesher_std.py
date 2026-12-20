@@ -328,3 +328,74 @@ resetInter = mesher.build(
     ]
 )
 ott.assert_almost_equal(resetInter.getVolume(), 4.0)
+
+# Cylinder factorization: cylinders sharing an injection set satisfy
+# (B1 x E1) cap (B2 x E2) = (B1 cap B2) x (E1 cap E2), so the intersection
+# is computed in base dimension and extruded lazily.
+# 2D rectangles: base 1D intervals, extension along y.
+base1 = ot.IntervalMesher([2]).build(ot.Interval([0.0], [2.0]))
+base2 = ot.IntervalMesher([3]).build(ot.Interval([1.0], [3.0]))
+ext1 = ot.Interval([0.0], [4.0])
+ext2 = ot.Interval([2.0], [5.0])
+cyl1 = otmeshing.Cylinder(base1, ext1, [1], 2)
+cyl2 = otmeshing.Cylinder(base2, ext2, [1], 2)
+inter = mesher.buildCylinder([cyl1, cyl2])
+print(f"factorized 2D: {inter} vol={inter.getVolume():.6g}")
+assert inter.isValid()
+ott.assert_almost_equal(inter.getVolume(), 2.0)
+
+# 2D empty intersection on disjoint extensions and on disjoint bases.
+cyl3 = otmeshing.Cylinder(base1, ot.Interval([10.0], [11.0]), [1], 2)
+assert mesher.buildCylinder([cyl1, cyl3]).getVolume() == 0.0
+base4 = ot.IntervalMesher([2]).build(ot.Interval([5.0], [7.0]))
+cyl4 = otmeshing.Cylinder(base4, ext1, [1], 2)
+assert mesher.buildCylinder([cyl1, cyl4]).getVolume() == 0.0
+
+# Single-cylinder mesh conversion through the prism path.
+single = cyl1.computeMesh()
+assert single.isValid()
+ott.assert_almost_equal(single.getVolume(), cyl1.getVolume())
+
+# 3D parallel prisms: convex polygonal bases, common injection along z.
+n = 16
+circle1 = [[math.cos(2.0 * math.pi * i / n), math.sin(2.0 * math.pi * i / n)] for i in range(n)]
+circle2 = [[0.5 + math.cos(2.0 * math.pi * i / n), math.sin(2.0 * math.pi * i / n)] for i in range(n)]
+disc1 = otmeshing.PolygonMesher().build(circle1)
+disc2 = otmeshing.PolygonMesher().build(circle2)
+cylA = otmeshing.Cylinder(disc1, ot.Interval([0.0], [2.0]), [2], 2)
+cylB = otmeshing.Cylinder(disc2, ot.Interval([1.0], [4.0]), [2], 2)
+interAB = mesher.buildCylinder([cylA, cylB])
+assert interAB.isValid()
+baseInter = otmeshing.CloudMesher().build(
+    mesher.buildConvexSample([disc1.getVertices(), disc2.getVertices()])
+)
+ott.assert_almost_equal(interAB.getVolume(), baseInter.getVolume())
+
+# Non-convex base with common injection: self-intersection is the cylinder.
+star = [
+    [
+        math.cos(2.0 * math.pi * i / n) * (1.0 if i % 2 == 0 else 1.5),
+        math.sin(2.0 * math.pi * i / n) * (1.0 if i % 2 == 0 else 1.5),
+    ]
+    for i in range(n)
+]
+starDisc = otmeshing.PolygonMesher().build(star)
+cylStar = otmeshing.Cylinder(starDisc, ot.Interval([0.0], [1.0]), [2], 2)
+interStar = mesher.buildCylinder([cylStar, cylStar])
+assert interStar.isValid()
+ott.assert_almost_equal(interStar.getVolume(), cylStar.getVolume())
+
+# Permuted injection sets are canonicalized before factorization.
+baseA = ot.IntervalMesher([2]).build(ot.Interval([0.0], [2.0]))
+baseB = ot.IntervalMesher([2]).build(ot.Interval([1.0], [3.0]))
+cylPermA = otmeshing.Cylinder(baseA, ot.Interval([0.0, 10.0], [4.0, 20.0]), [1, 2], 2)
+cylPermB = otmeshing.Cylinder(baseB, ot.Interval([10.0, 2.0], [20.0, 5.0]), [2, 1], 2)
+interPerm = mesher.buildCylinder([cylPermA, cylPermB])
+assert interPerm.isValid()
+ott.assert_almost_equal(interPerm.getVolume(), 20.0)
+
+# Three-cylinder common injection: associative intersection.
+cylC = otmeshing.Cylinder(base1, ot.Interval([1.0], [3.0]), [1], 2)
+inter3 = mesher.buildCylinder([cyl1, cyl2, cylC])
+assert inter3.isValid()
+ott.assert_almost_equal(inter3.getVolume(), 1.0)

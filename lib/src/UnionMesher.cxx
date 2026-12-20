@@ -205,7 +205,9 @@ Mesh UnionMesher::CompressMesh(const Mesh & mesh)
 
   LOGDEBUG(OSS() << "recompression fullSize=" << fullSize << " compressedSize=" << nRoots);
 
-  // renumber vertex indices
+  // renumber vertex indices, drop simplices collapsed by welding (repeated
+  // vertex index, zero intrinsic dimension), then compact the vertices left
+  // unused
   for (UnsignedInteger i = 0; i < simplices.getSize(); ++ i)
     for (UnsignedInteger j = 0; j <= dimension; ++ j)
       simplices(i, j) = compressedVertexMap[simplices(i, j)];
@@ -230,24 +232,36 @@ Mesh UnionMesher::CompressMesh(const Mesh & mesh)
       }
     targetDimension = std::max(targetDimension, firstRepeat[i] - 1);
   }
-  UnsignedInteger keptNumber = 0;
+  Indices usedCompressed(nRoots, 0);
+  Collection<Indices> keptSimplices(0);
   for (UnsignedInteger i = 0; i < simplices.getSize(); ++ i)
     if (firstRepeat[i] - 1 == targetDimension)
-      ++ keptNumber;
-  if (keptNumber < simplices.getSize())
-  {
-    IndicesCollection keptSimplices(keptNumber, dimension + 1);
-    UnsignedInteger keptIndex = 0;
-    for (UnsignedInteger i = 0; i < simplices.getSize(); ++ i)
-      if (firstRepeat[i] - 1 == targetDimension)
+    {
+      Indices simplex(dimension + 1);
+      for (UnsignedInteger j = 0; j <= dimension; ++ j)
       {
-        for (UnsignedInteger j = 0; j <= dimension; ++ j)
-          keptSimplices(keptIndex, j) = simplices(i, j);
-        ++ keptIndex;
+        simplex[j] = simplices(i, j);
+        usedCompressed[simplex[j]] = 1;
       }
-    return Mesh(verticesCompressed, keptSimplices);
+      keptSimplices.add(simplex);
+    }
+  Indices compactMap(nRoots, nRoots);
+  Sample compactVertices(0, dimension);
+  for (UnsignedInteger i = 0; i < nRoots; ++ i)
+  {
+    if (!usedCompressed[i])
+      continue;
+    compactMap[i] = compactVertices.getSize();
+    compactVertices.add(verticesCompressed[i]);
   }
-  return Mesh(verticesCompressed, simplices);
+  Collection<Indices> compactSimplices(keptSimplices.getSize());
+  for (UnsignedInteger i = 0; i < keptSimplices.getSize(); ++ i)
+  {
+    compactSimplices[i] = Indices(dimension + 1);
+    for (UnsignedInteger j = 0; j <= dimension; ++ j)
+      compactSimplices[i][j] = compactMap[keptSimplices[i][j]];
+  }
+  return Mesh(compactVertices, IndicesCollection(compactSimplices));
 }
 
 namespace
